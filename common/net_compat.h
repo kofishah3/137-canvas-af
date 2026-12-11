@@ -117,6 +117,20 @@ static inline int net_set_nodelay(net_socket_t sock, int enabled)
 #endif
 }
 
+static inline int net_set_nosigpipe(net_socket_t sock)
+{
+#if defined(SO_NOSIGPIPE) && !defined(_WIN32)
+    int flag = 1;
+    return (setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE,
+                       &flag, (socklen_t)sizeof(flag)) == 0)
+               ? 0
+               : -1;
+#else
+    (void)sock;
+    return 0;
+#endif
+}
+
 static inline int net_last_error(void)
 {
 #ifdef _WIN32

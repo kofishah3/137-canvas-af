@@ -13,6 +13,7 @@
 #define NET_TX_INITIAL_CAP 1024u
 #define NET_TX_MAX_CAP (256u * 1024u)
 #define NET_READ_CHUNK_SIZE 4096u
+#define NET_RX_MAX_CAP ((size_t)PROTO_HEADER_SIZE + (size_t)PROTO_MAX_PAYLOAD_SIZE + (size_t)NET_READ_CHUNK_SIZE)
 #define NET_MAX_BYTES_PER_POLL (256u * 1024u)
 #define NET_EVENT_QUEUE_CAP 256u
 #define NET_CONNECT_TIMEOUT_MS 5000u
@@ -69,9 +70,33 @@ static void push_event(NetClient *nc, const NetEvent *ev)
 {
     if (nc->ev_count == NET_EVENT_QUEUE_CAP)
     {
-        /* Drop oldest event to keep ring buffer bounded */
-        nc->ev_head = (nc->ev_head + 1u) % NET_EVENT_QUEUE_CAP;
-        nc->ev_count--;
+        if (ev->type == NET_EVENT_PIXEL_UPDATE)
+        {
+            return;
+        }
+        bool evicted = false;
+        for (size_t i = 0; i < nc->ev_count; i++)
+        {
+            size_t idx = (nc->ev_head + i) % NET_EVENT_QUEUE_CAP;
+            if (nc->events[idx].type == NET_EVENT_PIXEL_UPDATE)
+            {
+                for (size_t j = i; j + 1u < nc->ev_count; j++)
+                {
+                    size_t dst = (nc->ev_head + j) % NET_EVENT_QUEUE_CAP;
+                    size_t src = (nc->ev_head + j + 1u) % NET_EVENT_QUEUE_CAP;
+                    nc->events[dst] = nc->events[src];
+                }
+                nc->ev_tail = (nc->ev_tail + NET_EVENT_QUEUE_CAP - 1u) % NET_EVENT_QUEUE_CAP;
+                nc->ev_count--;
+                evicted = true;
+                break;
+            }
+        }
+        if (!evicted)
+        {
+            nc->ev_head = (nc->ev_head + 1u) % NET_EVENT_QUEUE_CAP;
+            nc->ev_count--;
+        }
     }
     nc->events[nc->ev_tail] = *ev;
     nc->ev_tail = (nc->ev_tail + 1u) % NET_EVENT_QUEUE_CAP;
@@ -112,7 +137,7 @@ static bool ensure_rx_capacity(NetClient *nc, size_t min_cap)
     {
         return true;
     }
-    size_t max_cap = (size_t)PROTO_HEADER_SIZE + (size_t)PROTO_MAX_PAYLOAD_SIZE;
+    size_t max_cap = NET_RX_MAX_CAP;
     if (min_cap > max_cap)
     {
         return false;
@@ -268,9 +293,11 @@ static bool handle_welcome(NetClient *nc, const uint8_t *payload, size_t payload
         return false;
     }
 
+    /*
+      Do not publish canvas_width/canvas_height until MSG_CANVAS_SNAPSHOT
+      allocates and populates canvas_buf, preventing out-of-bounds reads on reconnect.
+    */
     nc->view.client_id = w.client_id;
-    nc->view.canvas_width = w.canvas_width;
-    nc->view.canvas_height = w.canvas_height;
     nc->view.cooldown_duration_ms = w.cooldown_ms;
     nc->view.cooldown_remaining_ms = 0;
     nc->view.palette_size = (w.palette_size > 0 && w.palette_size <= PROTO_PALETTE_MAX)
@@ -323,6 +350,16 @@ static bool handle_canvas_snapshot(NetClient *nc, const uint8_t *payload, size_t
     }
 
     memcpy(nc->canvas_buf, pixels, pixel_count);
+    uint8_t max_color = (nc->view.palette_size > 0 && nc->view.palette_size <= PROTO_PALETTE_MAX)
+                            ? nc->view.palette_size
+                            : (uint8_t)PROTO_PALETTE_MAX;
+    for (size_t i = 0; i < pixel_count; i++)
+    {
+        if (nc->canvas_buf[i] >= max_color)
+        {
+            nc->canvas_buf[i] = 0;
+        }
+    }
     nc->view.canvas_width = hdr.width;
     nc->view.canvas_height = hdr.height;
     nc->view.canvas_pixels = nc->canvas_buf;
@@ -362,6 +399,11 @@ static bool handle_pixel_update(NetClient *nc, const uint8_t *payload, size_t pa
         /* Guard against out-of-bounds write without crashing */
         return true;
     }
+    if (upd.color >= nc->view.palette_size || upd.color >= PROTO_PALETTE_MAX)
+    {
+        /* Guard against invalid palette index from server */
+        return true;
+    }
 
     size_t idx = (size_t)upd.y * (size_t)nc->view.canvas_width + (size_t)upd.x;
     nc->canvas_buf[idx] = upd.color;
@@ -380,6 +422,11 @@ static bool handle_pixel_update(NetClient *nc, const uint8_t *payload, size_t pa
 
 static bool handle_place_ack(NetClient *nc, const uint8_t *payload, size_t payload_len)
 {
+    if (nc->view.state != NET_STATE_CONNECTED)
+    {
+        return true;
+    }
+
     ProtoPlaceAck ack;
     if (!proto_decode_place_ack(payload, payload_len, &ack))
     {
@@ -408,6 +455,11 @@ static bool handle_place_ack(NetClient *nc, const uint8_t *payload, size_t paylo
 
 static bool handle_place_reject(NetClient *nc, const uint8_t *payload, size_t payload_len)
 {
+    if (nc->view.state != NET_STATE_CONNECTED)
+    {
+        return true;
+    }
+
     ProtoPlaceReject rej;
     if (!proto_decode_place_reject(payload, payload_len, &rej))
     {
@@ -527,13 +579,27 @@ static void poll_read_and_parse(NetClient *nc)
 
     while (nc->sock != NET_INVALID_SOCKET && total_read < NET_MAX_BYTES_PER_POLL)
     {
-        if (!ensure_rx_capacity(nc, nc->rx_len + NET_READ_CHUNK_SIZE))
+        size_t space = (nc->rx_len < NET_RX_MAX_CAP) ? (NET_RX_MAX_CAP - nc->rx_len) : 0u;
+        if (space == 0u)
+        {
+            // Buffer full: stop reading so the frame parser below can drain complete frames */
+            break;
+        }
+
+        size_t chunk = (space < NET_READ_CHUNK_SIZE) ? space : NET_READ_CHUNK_SIZE;
+        size_t poll_rem = NET_MAX_BYTES_PER_POLL - total_read;
+        if (chunk > poll_rem)
+        {
+            chunk = poll_rem;
+        }
+
+        if (!ensure_rx_capacity(nc, nc->rx_len + chunk))
         {
             fail_connection(nc, "Receive buffer limit exceeded", false);
             return;
         }
 
-        int n = net_recv(nc->sock, nc->rx_buf + nc->rx_len, NET_READ_CHUNK_SIZE);
+        int n = net_recv(nc->sock, nc->rx_buf + nc->rx_len, chunk);
         if (n > 0)
         {
             nc->rx_len += (size_t)n;
@@ -661,9 +727,22 @@ bool net_client_connect(NetClient *nc, const char *host, uint16_t port)
         return false;
     }
 
-    /* Clean up any previous connection cleanly */
+    // Clean up any previous connection and notify GUI if one was active
+    bool had_active = (nc->sock != NET_INVALID_SOCKET);
     close_transport(nc);
+    if (had_active)
+    {
+        NetEvent ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.type = NET_EVENT_DISCONNECTED;
+        push_event(nc, &ev);
+    }
+
     nc->view.client_id = 0;
+    nc->view.canvas_width = 0;
+    nc->view.canvas_height = 0;
+    nc->view.canvas_pixels = NULL;
+    nc->view.canvas_dirty = false;
     nc->view.cooldown_remaining_ms = 0;
     nc->view.last_error[0] = '\0';
 
@@ -717,6 +796,7 @@ bool net_client_connect(NetClient *nc, const char *host, uint16_t port)
     }
 
     (void)net_set_nodelay(sock, 1);
+    (void)net_set_nosigpipe(sock);
 
     int rc = connect(sock, res->ai_addr, (net_socklen_t)res->ai_addrlen);
     freeaddrinfo(res);
@@ -905,7 +985,7 @@ void net_client_clear_dirty(NetClient *nc)
 
 bool net_client_get_pixel(const NetClient *nc, uint16_t x, uint16_t y, uint8_t *out_color)
 {
-    if (nc == NULL || out_color == NULL || nc->canvas_buf == NULL)
+    if (nc == NULL || out_color == NULL || nc->view.canvas_pixels == NULL || nc->canvas_buf == NULL)
     {
         return false;
     }
@@ -913,7 +993,12 @@ bool net_client_get_pixel(const NetClient *nc, uint16_t x, uint16_t y, uint8_t *
     {
         return false;
     }
-    *out_color = nc->canvas_buf[(size_t)y * (size_t)nc->view.canvas_width + (size_t)x];
+    size_t idx = (size_t)y * (size_t)nc->view.canvas_width + (size_t)x;
+    if (idx >= nc->canvas_buf_cap)
+    {
+        return false;
+    }
+    *out_color = nc->canvas_buf[idx];
     return true;
 }
 
