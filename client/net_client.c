@@ -1,0 +1,1036 @@
+/*
+   Non-blocking TCP client implementation with stream framing, handshake,
+   canvas snapshot synchronization, pixel placement, and error recovery.
+*/
+#include "net_client.h"
+#include "../common/net_compat.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define NET_RX_INITIAL_CAP 8192u
+#define NET_TX_INITIAL_CAP 1024u
+#define NET_TX_MAX_CAP (256u * 1024u)
+#define NET_READ_CHUNK_SIZE 4096u
+#define NET_RX_MAX_CAP ((size_t)PROTO_HEADER_SIZE + (size_t)PROTO_MAX_PAYLOAD_SIZE + (size_t)NET_READ_CHUNK_SIZE)
+#define NET_MAX_BYTES_PER_POLL (256u * 1024u)
+#define NET_EVENT_QUEUE_CAP 256u
+#define NET_CONNECT_TIMEOUT_MS 5000u
+#define NET_HANDSHAKE_TIMEOUT_MS 5000u
+
+static int g_platform_refcount = 0;
+
+struct NetClient
+{
+    net_socket_t sock;
+
+    /* Owned canvas buffer (exposed as const pointer via view.canvas_pixels) */
+    uint8_t *canvas_buf;
+    size_t canvas_buf_cap;
+
+    /* Receive stream buffer (handles partial & coalesced TCP reads) */
+    uint8_t *rx_buf;
+    size_t rx_len;
+    size_t rx_cap;
+
+    /* Transmit queue buffer (handles partial non-blocking TCP sends) */
+    uint8_t *tx_buf;
+    size_t tx_len;
+    size_t tx_cap;
+
+    /* Timers (in milliseconds, ticked by dt_ms in net_client_poll) */
+    uint32_t state_elapsed_ms;
+
+    /* Ring buffer of discrete events for optional GUI consumption */
+    NetEvent events[NET_EVENT_QUEUE_CAP];
+    size_t ev_head;
+    size_t ev_tail;
+    size_t ev_count;
+
+    /* Public read-only view */
+    NetClientView view;
+};
+
+static void copy_str(char *dst, size_t dst_size, const char *src)
+{
+    if (dst == NULL || dst_size == 0)
+    {
+        return;
+    }
+    if (src == NULL)
+    {
+        dst[0] = '\0';
+        return;
+    }
+    snprintf(dst, dst_size, "%s", src);
+}
+
+static void push_event(NetClient *nc, const NetEvent *ev)
+{
+    if (nc->ev_count == NET_EVENT_QUEUE_CAP)
+    {
+        if (ev->type == NET_EVENT_PIXEL_UPDATE)
+        {
+            return;
+        }
+        bool evicted = false;
+        for (size_t i = 0; i < nc->ev_count; i++)
+        {
+            size_t idx = (nc->ev_head + i) % NET_EVENT_QUEUE_CAP;
+            if (nc->events[idx].type == NET_EVENT_PIXEL_UPDATE)
+            {
+                for (size_t j = i; j + 1u < nc->ev_count; j++)
+                {
+                    size_t dst = (nc->ev_head + j) % NET_EVENT_QUEUE_CAP;
+                    size_t src = (nc->ev_head + j + 1u) % NET_EVENT_QUEUE_CAP;
+                    nc->events[dst] = nc->events[src];
+                }
+                nc->ev_tail = (nc->ev_tail + NET_EVENT_QUEUE_CAP - 1u) % NET_EVENT_QUEUE_CAP;
+                nc->ev_count--;
+                evicted = true;
+                break;
+            }
+        }
+        if (!evicted)
+        {
+            nc->ev_head = (nc->ev_head + 1u) % NET_EVENT_QUEUE_CAP;
+            nc->ev_count--;
+        }
+    }
+    nc->events[nc->ev_tail] = *ev;
+    nc->ev_tail = (nc->ev_tail + 1u) % NET_EVENT_QUEUE_CAP;
+    nc->ev_count++;
+}
+
+static void close_transport(NetClient *nc)
+{
+    if (nc->sock != NET_INVALID_SOCKET)
+    {
+        net_close_socket(nc->sock);
+        nc->sock = NET_INVALID_SOCKET;
+    }
+    nc->rx_len = 0;
+    nc->tx_len = 0;
+    nc->state_elapsed_ms = 0;
+}
+
+static void fail_connection(NetClient *nc, const char *reason, bool is_disconnect)
+{
+    close_transport(nc);
+    nc->view.state = is_disconnect ? NET_STATE_DISCONNECTED : NET_STATE_ERROR;
+    copy_str(nc->view.status_message, sizeof(nc->view.status_message), reason);
+    if (!is_disconnect)
+    {
+        copy_str(nc->view.last_error, sizeof(nc->view.last_error), reason);
+    }
+
+    NetEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = is_disconnect ? NET_EVENT_DISCONNECTED : NET_EVENT_ERROR;
+    push_event(nc, &ev);
+}
+
+static bool ensure_rx_capacity(NetClient *nc, size_t min_cap)
+{
+    if (min_cap <= nc->rx_cap)
+    {
+        return true;
+    }
+    size_t max_cap = NET_RX_MAX_CAP;
+    if (min_cap > max_cap)
+    {
+        return false;
+    }
+    size_t new_cap = (nc->rx_cap > 0) ? nc->rx_cap : NET_RX_INITIAL_CAP;
+    while (new_cap < min_cap)
+    {
+        if (new_cap > max_cap / 2u)
+        {
+            new_cap = max_cap;
+            break;
+        }
+        new_cap *= 2u;
+    }
+    uint8_t *grown = (uint8_t *)realloc(nc->rx_buf, new_cap);
+    if (grown == NULL)
+    {
+        return false;
+    }
+    nc->rx_buf = grown;
+    nc->rx_cap = new_cap;
+    return true;
+}
+
+static bool ensure_tx_capacity(NetClient *nc, size_t min_cap)
+{
+    if (min_cap <= nc->tx_cap)
+    {
+        return true;
+    }
+    if (min_cap > NET_TX_MAX_CAP)
+    {
+        return false;
+    }
+    size_t new_cap = (nc->tx_cap > 0) ? nc->tx_cap : NET_TX_INITIAL_CAP;
+    while (new_cap < min_cap)
+    {
+        if (new_cap > NET_TX_MAX_CAP / 2u)
+        {
+            new_cap = NET_TX_MAX_CAP;
+            break;
+        }
+        new_cap *= 2u;
+    }
+    uint8_t *grown = (uint8_t *)realloc(nc->tx_buf, new_cap);
+    if (grown == NULL)
+    {
+        return false;
+    }
+    nc->tx_buf = grown;
+    nc->tx_cap = new_cap;
+    return true;
+}
+
+static bool flush_tx(NetClient *nc)
+{
+    while (nc->tx_len > 0 && nc->sock != NET_INVALID_SOCKET)
+    {
+        int sent = net_send(nc->sock, nc->tx_buf, nc->tx_len);
+        if (sent > 0)
+        {
+            size_t n = (size_t)sent;
+            if (n < nc->tx_len)
+            {
+                memmove(nc->tx_buf, nc->tx_buf + n, nc->tx_len - n);
+            }
+            nc->tx_len -= n;
+        }
+        else if (sent == 0)
+        {
+            return true;
+        }
+        else
+        {
+            int err = net_last_error();
+            if (net_err_would_block(err))
+            {
+                return true;
+            }
+            if (net_err_interrupted(err))
+            {
+                continue;
+            }
+            char msg[128];
+            snprintf(msg, sizeof(msg), "Send failed (socket error %d)", err);
+            fail_connection(nc, msg, false);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool enqueue_tx(NetClient *nc, const uint8_t *data, size_t len)
+{
+    if (len == 0)
+    {
+        return true;
+    }
+    if (!ensure_tx_capacity(nc, nc->tx_len + len))
+    {
+        return false;
+    }
+    memcpy(nc->tx_buf + nc->tx_len, data, len);
+    nc->tx_len += len;
+    return flush_tx(nc);
+}
+
+static bool start_handshake(NetClient *nc)
+{
+    ProtoHello hello;
+    hello.proto_version = (uint8_t)PROTO_VERSION;
+
+    uint8_t frame[PROTO_HEADER_SIZE + PROTO_HELLO_PAYLOAD_SIZE];
+    size_t n = proto_encode_hello(frame, sizeof(frame), &hello);
+    if (n == 0)
+    {
+        fail_connection(nc, "Failed to encode handshake message", false);
+        return false;
+    }
+
+    nc->view.state = NET_STATE_HANDSHAKING;
+    nc->state_elapsed_ms = 0;
+    copy_str(nc->view.status_message, sizeof(nc->view.status_message), "Handshaking with server...");
+
+    if (!enqueue_tx(nc, frame, n))
+    {
+        if (nc->view.state != NET_STATE_ERROR)
+        {
+            fail_connection(nc, "Failed to queue handshake", false);
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool handle_welcome(NetClient *nc, const uint8_t *payload, size_t payload_len)
+{
+    if (nc->view.state != NET_STATE_HANDSHAKING)
+    {
+        fail_connection(nc, "Unexpected MSG_WELCOME from server", false);
+        return false;
+    }
+
+    ProtoWelcome w;
+    if (!proto_decode_welcome(payload, payload_len, &w))
+    {
+        fail_connection(nc, "Malformed MSG_WELCOME from server", false);
+        return false;
+    }
+    if (w.canvas_width == 0 || w.canvas_height == 0)
+    {
+        fail_connection(nc, "Server reported invalid canvas dimensions", false);
+        return false;
+    }
+
+    /*
+      Do not publish canvas_width/canvas_height until MSG_CANVAS_SNAPSHOT
+      allocates and populates canvas_buf, preventing out-of-bounds reads on reconnect.
+    */
+    nc->view.client_id = w.client_id;
+    nc->view.cooldown_duration_ms = w.cooldown_ms;
+    nc->view.cooldown_remaining_ms = 0;
+    nc->view.palette_size = (w.palette_size > 0 && w.palette_size <= PROTO_PALETTE_MAX)
+                                ? w.palette_size
+                                : (uint8_t)PROTO_PALETTE_MAX;
+
+    nc->view.state = NET_STATE_SYNCING;
+    nc->state_elapsed_ms = 0;
+    snprintf(nc->view.status_message, sizeof(nc->view.status_message),
+             "Connected as client #%u, loading canvas...", w.client_id);
+
+    NetEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = NET_EVENT_CONNECTED;
+    ev.data.connected.client_id = w.client_id;
+    ev.data.connected.canvas_width = w.canvas_width;
+    ev.data.connected.canvas_height = w.canvas_height;
+    ev.data.connected.cooldown_ms = w.cooldown_ms;
+    push_event(nc, &ev);
+    return true;
+}
+
+static bool handle_canvas_snapshot(NetClient *nc, const uint8_t *payload, size_t payload_len)
+{
+    if (nc->view.state != NET_STATE_SYNCING && nc->view.state != NET_STATE_CONNECTED)
+    {
+        fail_connection(nc, "Received canvas snapshot before handshake completed", false);
+        return false;
+    }
+
+    ProtoSnapshotHeader hdr;
+    const uint8_t *pixels = NULL;
+    if (!proto_decode_snapshot_header(payload, payload_len, &hdr, &pixels))
+    {
+        fail_connection(nc, "Malformed MSG_CANVAS_SNAPSHOT from server", false);
+        return false;
+    }
+
+    size_t pixel_count = (size_t)hdr.width * (size_t)hdr.height;
+    if (pixel_count > nc->canvas_buf_cap)
+    {
+        uint8_t *new_buf = (uint8_t *)realloc(nc->canvas_buf, pixel_count);
+        if (new_buf == NULL)
+        {
+            fail_connection(nc, "Out of memory allocating canvas buffer", false);
+            return false;
+        }
+        nc->canvas_buf = new_buf;
+        nc->canvas_buf_cap = pixel_count;
+    }
+
+    memcpy(nc->canvas_buf, pixels, pixel_count);
+    uint8_t max_color = (nc->view.palette_size > 0 && nc->view.palette_size <= PROTO_PALETTE_MAX)
+                            ? nc->view.palette_size
+                            : (uint8_t)PROTO_PALETTE_MAX;
+    for (size_t i = 0; i < pixel_count; i++)
+    {
+        if (nc->canvas_buf[i] >= max_color)
+        {
+            nc->canvas_buf[i] = 0;
+        }
+    }
+    nc->view.canvas_width = hdr.width;
+    nc->view.canvas_height = hdr.height;
+    nc->view.canvas_pixels = nc->canvas_buf;
+    nc->view.canvas_dirty = true;
+    nc->view.state = NET_STATE_CONNECTED;
+    nc->state_elapsed_ms = 0;
+
+    snprintf(nc->view.status_message, sizeof(nc->view.status_message),
+             "Connected (ID #%u) - %ux%u canvas",
+             nc->view.client_id, (unsigned)hdr.width, (unsigned)hdr.height);
+
+    NetEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = NET_EVENT_SNAPSHOT_RECEIVED;
+    ev.data.snapshot.width = hdr.width;
+    ev.data.snapshot.height = hdr.height;
+    push_event(nc, &ev);
+    return true;
+}
+
+static bool handle_pixel_update(NetClient *nc, const uint8_t *payload, size_t payload_len)
+{
+    if (nc->view.state != NET_STATE_CONNECTED || nc->canvas_buf == NULL)
+    {
+        /* Ignore updates before initial snapshot if server broadcasts eagerly */
+        return true;
+    }
+
+    ProtoPixelUpdate upd;
+    if (!proto_decode_pixel_update(payload, payload_len, &upd))
+    {
+        fail_connection(nc, "Malformed MSG_PIXEL_UPDATE from server", false);
+        return false;
+    }
+    if (upd.x >= nc->view.canvas_width || upd.y >= nc->view.canvas_height)
+    {
+        /* Guard against out-of-bounds write without crashing */
+        return true;
+    }
+    if (upd.color >= nc->view.palette_size || upd.color >= PROTO_PALETTE_MAX)
+    {
+        /* Guard against invalid palette index from server */
+        return true;
+    }
+
+    size_t idx = (size_t)upd.y * (size_t)nc->view.canvas_width + (size_t)upd.x;
+    nc->canvas_buf[idx] = upd.color;
+    nc->view.canvas_dirty = true;
+
+    NetEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = NET_EVENT_PIXEL_UPDATE;
+    ev.data.pixel.x = upd.x;
+    ev.data.pixel.y = upd.y;
+    ev.data.pixel.color = upd.color;
+    ev.data.pixel.placed_by_client_id = upd.placed_by_client_id;
+    push_event(nc, &ev);
+    return true;
+}
+
+static bool handle_place_ack(NetClient *nc, const uint8_t *payload, size_t payload_len)
+{
+    if (nc->view.state != NET_STATE_CONNECTED)
+    {
+        return true;
+    }
+
+    ProtoPlaceAck ack;
+    if (!proto_decode_place_ack(payload, payload_len, &ack))
+    {
+        fail_connection(nc, "Malformed MSG_PLACE_ACK from server", false);
+        return false;
+    }
+
+    nc->view.cooldown_remaining_ms = ack.cooldown_ms;
+    if (ack.cooldown_ms > 0)
+    {
+        snprintf(nc->view.status_message, sizeof(nc->view.status_message),
+                 "Pixel placed (cooldown %.1fs)", (double)ack.cooldown_ms / 1000.0);
+    }
+    else
+    {
+        copy_str(nc->view.status_message, sizeof(nc->view.status_message), "Pixel placed");
+    }
+
+    NetEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = NET_EVENT_PLACE_ACK;
+    ev.data.ack.cooldown_ms = ack.cooldown_ms;
+    push_event(nc, &ev);
+    return true;
+}
+
+static bool handle_place_reject(NetClient *nc, const uint8_t *payload, size_t payload_len)
+{
+    if (nc->view.state != NET_STATE_CONNECTED)
+    {
+        return true;
+    }
+
+    ProtoPlaceReject rej;
+    if (!proto_decode_place_reject(payload, payload_len, &rej))
+    {
+        fail_connection(nc, "Malformed MSG_PLACE_REJECT from server", false);
+        return false;
+    }
+
+    if (rej.reason == (uint8_t)REJECT_COOLDOWN)
+    {
+        nc->view.cooldown_remaining_ms = rej.remaining_ms;
+        snprintf(nc->view.status_message, sizeof(nc->view.status_message),
+                 "Cooldown active (%.1fs left)", (double)rej.remaining_ms / 1000.0);
+    }
+    else
+    {
+        snprintf(nc->view.status_message, sizeof(nc->view.status_message),
+                 "Placement rejected: %s", proto_reject_reason_str(rej.reason));
+    }
+
+    NetEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = NET_EVENT_PLACE_REJECT;
+    ev.data.reject.reason = rej.reason;
+    ev.data.reject.remaining_ms = rej.remaining_ms;
+    push_event(nc, &ev);
+    return true;
+}
+
+static bool dispatch_frame(NetClient *nc, uint8_t type, const uint8_t *payload, size_t payload_len)
+{
+    switch ((ProtoMsgType)type)
+    {
+    case MSG_WELCOME:
+        return handle_welcome(nc, payload, payload_len);
+    case MSG_CANVAS_SNAPSHOT:
+        return handle_canvas_snapshot(nc, payload, payload_len);
+    case MSG_PIXEL_UPDATE:
+        return handle_pixel_update(nc, payload, payload_len);
+    case MSG_PLACE_ACK:
+        return handle_place_ack(nc, payload, payload_len);
+    case MSG_PLACE_REJECT:
+        return handle_place_reject(nc, payload, payload_len);
+    default:
+        /* Ignore unknown message types cleanly if framing is valid */
+        return true;
+    }
+}
+
+static void poll_connecting(NetClient *nc, uint32_t dt_ms)
+{
+    nc->state_elapsed_ms += dt_ms;
+
+    fd_set wfds;
+    fd_set efds;
+    FD_ZERO(&wfds);
+    FD_ZERO(&efds);
+    FD_SET(nc->sock, &wfds);
+    FD_SET(nc->sock, &efds);
+
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 0;
+
+    int nfds = 0;
+#ifndef _WIN32
+    nfds = nc->sock + 1;
+#endif
+
+    int ready = select(nfds, NULL, &wfds, &efds, &tv);
+    if (ready < 0)
+    {
+        int err = net_last_error();
+        if (net_err_interrupted(err))
+        {
+            return;
+        }
+        char msg[128];
+        snprintf(msg, sizeof(msg), "select() failed while connecting (error %d)", err);
+        fail_connection(nc, msg, false);
+        return;
+    }
+
+    if (ready == 0)
+    {
+        if (nc->state_elapsed_ms >= NET_CONNECT_TIMEOUT_MS)
+        {
+            fail_connection(nc, "Connection timed out", false);
+        }
+        return;
+    }
+
+    int so_err = 0;
+    if (net_get_socket_error(nc->sock, &so_err) != 0)
+    {
+        fail_connection(nc, "Failed to verify TCP connection status", false);
+        return;
+    }
+
+    if (FD_ISSET(nc->sock, &efds) || so_err != 0)
+    {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "Unable to connect to %s:%u (error %d)",
+                 nc->view.server_ip, (unsigned)nc->view.tcp_port, so_err);
+        fail_connection(nc, msg, false);
+        return;
+    }
+
+    if (FD_ISSET(nc->sock, &wfds))
+    {
+        (void)start_handshake(nc);
+    }
+}
+
+static void poll_read_and_parse(NetClient *nc)
+{
+    size_t total_read = 0;
+
+    while (nc->sock != NET_INVALID_SOCKET && total_read < NET_MAX_BYTES_PER_POLL)
+    {
+        size_t space = (nc->rx_len < NET_RX_MAX_CAP) ? (NET_RX_MAX_CAP - nc->rx_len) : 0u;
+        if (space == 0u)
+        {
+            // Buffer full: stop reading so the frame parser below can drain complete frames */
+            break;
+        }
+
+        size_t chunk = (space < NET_READ_CHUNK_SIZE) ? space : NET_READ_CHUNK_SIZE;
+        size_t poll_rem = NET_MAX_BYTES_PER_POLL - total_read;
+        if (chunk > poll_rem)
+        {
+            chunk = poll_rem;
+        }
+
+        if (!ensure_rx_capacity(nc, nc->rx_len + chunk))
+        {
+            fail_connection(nc, "Receive buffer limit exceeded", false);
+            return;
+        }
+
+        int n = net_recv(nc->sock, nc->rx_buf + nc->rx_len, chunk);
+        if (n > 0)
+        {
+            nc->rx_len += (size_t)n;
+            total_read += (size_t)n;
+        }
+        else if (n == 0)
+        {
+            fail_connection(nc, "Server closed the connection", true);
+            return;
+        }
+        else
+        {
+            int err = net_last_error();
+            if (net_err_would_block(err))
+            {
+                break;
+            }
+            if (net_err_interrupted(err))
+            {
+                continue;
+            }
+            char msg[128];
+            snprintf(msg, sizeof(msg), "Connection lost (socket error %d)", err);
+            fail_connection(nc, msg, false);
+            return;
+        }
+    }
+
+    /* Extract and dispatch all complete TCP frames currently buffered */
+    size_t offset = 0;
+    while (nc->rx_len - offset >= PROTO_HEADER_SIZE)
+    {
+        ProtoFrameHeader hdr;
+        proto_decode_header(nc->rx_buf + offset, nc->rx_len - offset, &hdr);
+
+        if (hdr.payload_len > PROTO_MAX_PAYLOAD_SIZE)
+        {
+            fail_connection(nc, "Server sent frame exceeding maximum payload size", false);
+            return;
+        }
+
+        size_t frame_size = (size_t)PROTO_HEADER_SIZE + (size_t)hdr.payload_len;
+        if (nc->rx_len - offset < frame_size)
+        {
+            /* Incomplete frame; wait for remaining bytes on future poll */
+            if (!ensure_rx_capacity(nc, frame_size))
+            {
+                fail_connection(nc, "Out of memory growing receive buffer", false);
+                return;
+            }
+            break;
+        }
+
+        if (!dispatch_frame(nc, hdr.type, nc->rx_buf + offset + PROTO_HEADER_SIZE, hdr.payload_len))
+        {
+            return;
+        }
+        offset += frame_size;
+    }
+
+    if (offset > 0)
+    {
+        size_t remaining = nc->rx_len - offset;
+        if (remaining > 0)
+        {
+            memmove(nc->rx_buf, nc->rx_buf + offset, remaining);
+        }
+        nc->rx_len = remaining;
+    }
+}
+
+NetClient *net_client_create(void)
+{
+    if (g_platform_refcount == 0)
+    {
+        if (net_platform_init() != 0)
+        {
+            return NULL;
+        }
+    }
+    g_platform_refcount++;
+
+    NetClient *nc = (NetClient *)calloc(1u, sizeof(NetClient));
+    if (nc == NULL)
+    {
+        g_platform_refcount--;
+        if (g_platform_refcount == 0)
+        {
+            net_platform_cleanup();
+        }
+        return NULL;
+    }
+
+    nc->sock = NET_INVALID_SOCKET;
+    nc->view.state = NET_STATE_DISCONNECTED;
+    nc->view.palette_size = (uint8_t)PROTO_PALETTE_MAX;
+    copy_str(nc->view.status_message, sizeof(nc->view.status_message), "Disconnected");
+    return nc;
+}
+
+void net_client_destroy(NetClient *nc)
+{
+    if (nc == NULL)
+    {
+        return;
+    }
+    close_transport(nc);
+    free(nc->canvas_buf);
+    free(nc->rx_buf);
+    free(nc->tx_buf);
+    free(nc);
+
+    g_platform_refcount--;
+    if (g_platform_refcount <= 0)
+    {
+        g_platform_refcount = 0;
+        net_platform_cleanup();
+    }
+}
+
+bool net_client_connect(NetClient *nc, const char *host, uint16_t port)
+{
+    if (nc == NULL || host == NULL || host[0] == '\0' || port == 0)
+    {
+        return false;
+    }
+
+    // Clean up any previous connection and notify GUI if one was active
+    bool had_active = (nc->sock != NET_INVALID_SOCKET);
+    close_transport(nc);
+    if (had_active)
+    {
+        NetEvent ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.type = NET_EVENT_DISCONNECTED;
+        push_event(nc, &ev);
+    }
+
+    nc->view.client_id = 0;
+    nc->view.canvas_width = 0;
+    nc->view.canvas_height = 0;
+    nc->view.canvas_pixels = NULL;
+    nc->view.canvas_dirty = false;
+    nc->view.cooldown_remaining_ms = 0;
+    nc->view.last_error[0] = '\0';
+
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
+
+    int gai = getaddrinfo(host, port_str, &hints, &res);
+    if (gai != 0 || res == NULL)
+    {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "Could not resolve host '%s'", host);
+        fail_connection(nc, msg, false);
+        return false;
+    }
+
+    /* Record resolved IPv4 string so GUI / future UDP module can read it */
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    if (res->ai_addrlen >= sizeof(sin))
+    {
+        memcpy(&sin, res->ai_addr, sizeof(sin));
+    }
+    if (inet_ntop(AF_INET, &sin.sin_addr, nc->view.server_ip,
+                  sizeof(nc->view.server_ip)) == NULL)
+    {
+        copy_str(nc->view.server_ip, sizeof(nc->view.server_ip), host);
+    }
+    nc->view.tcp_port = port;
+
+    net_socket_t sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (sock == NET_INVALID_SOCKET)
+    {
+        freeaddrinfo(res);
+        fail_connection(nc, "Failed to create TCP socket", false);
+        return false;
+    }
+
+    if (net_set_nonblocking(sock, 1) != 0)
+    {
+        net_close_socket(sock);
+        freeaddrinfo(res);
+        fail_connection(nc, "Failed to enable non-blocking socket mode", false);
+        return false;
+    }
+
+    (void)net_set_nodelay(sock, 1);
+    (void)net_set_nosigpipe(sock);
+
+    int rc = connect(sock, res->ai_addr, (net_socklen_t)res->ai_addrlen);
+    freeaddrinfo(res);
+
+    if (rc == 0)
+    {
+        nc->sock = sock;
+        return start_handshake(nc);
+    }
+
+    int err = net_last_error();
+    if (!net_err_in_progress(err))
+    {
+        net_close_socket(sock);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "Connect failed to %s:%u (error %d)",
+                 nc->view.server_ip, (unsigned)port, err);
+        fail_connection(nc, msg, false);
+        return false;
+    }
+
+    nc->sock = sock;
+    nc->view.state = NET_STATE_CONNECTING;
+    nc->state_elapsed_ms = 0;
+    snprintf(nc->view.status_message, sizeof(nc->view.status_message),
+             "Connecting to %s:%u...", nc->view.server_ip, (unsigned)port);
+    return true;
+}
+
+void net_client_disconnect(NetClient *nc)
+{
+    if (nc == NULL)
+    {
+        return;
+    }
+    bool was_active = (nc->sock != NET_INVALID_SOCKET);
+    close_transport(nc);
+    nc->view.state = NET_STATE_DISCONNECTED;
+    nc->view.cooldown_remaining_ms = 0;
+    nc->view.last_error[0] = '\0';
+    copy_str(nc->view.status_message, sizeof(nc->view.status_message), "Disconnected");
+
+    if (was_active)
+    {
+        NetEvent ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.type = NET_EVENT_DISCONNECTED;
+        push_event(nc, &ev);
+    }
+}
+
+void net_client_poll(NetClient *nc, uint32_t dt_ms)
+{
+    if (nc == NULL)
+    {
+        return;
+    }
+
+    /* tick client-side cooldown display timer */
+    if (nc->view.cooldown_remaining_ms > 0)
+    {
+        if (dt_ms >= nc->view.cooldown_remaining_ms)
+        {
+            nc->view.cooldown_remaining_ms = 0;
+        }
+        else
+        {
+            nc->view.cooldown_remaining_ms -= dt_ms;
+        }
+    }
+
+    if (nc->sock == NET_INVALID_SOCKET)
+    {
+        return;
+    }
+
+    if (nc->view.state == NET_STATE_CONNECTING)
+    {
+        poll_connecting(nc, dt_ms);
+        return;
+    }
+
+    if (nc->view.state == NET_STATE_HANDSHAKING || nc->view.state == NET_STATE_SYNCING)
+    {
+        nc->state_elapsed_ms += dt_ms;
+        if (nc->state_elapsed_ms >= NET_HANDSHAKE_TIMEOUT_MS)
+        {
+            fail_connection(nc, "Handshake/sync with server timed out", false);
+            return;
+        }
+    }
+
+    /* Flush any pending outgoing bytes first */
+    if (nc->tx_len > 0)
+    {
+        if (!flush_tx(nc))
+        {
+            return;
+        }
+    }
+
+    /* Check if socket has readable bytes */
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(nc->sock, &rfds);
+
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 0;
+
+    int nfds = 0;
+#ifndef _WIN32
+    nfds = nc->sock + 1;
+#endif
+
+    int ready = select(nfds, &rfds, NULL, NULL, &tv);
+    if (ready < 0)
+    {
+        int err = net_last_error();
+        if (!net_err_interrupted(err))
+        {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "select() failed while polling (error %d)", err);
+            fail_connection(nc, msg, false);
+        }
+        return;
+    }
+
+    if (ready > 0 && FD_ISSET(nc->sock, &rfds))
+    {
+        poll_read_and_parse(nc);
+    }
+}
+
+bool net_client_send_pixel(NetClient *nc, uint16_t x, uint16_t y, uint8_t color)
+{
+    if (nc == NULL || nc->view.state != NET_STATE_CONNECTED)
+    {
+        return false;
+    }
+    if (x >= nc->view.canvas_width || y >= nc->view.canvas_height)
+    {
+        copy_str(nc->view.status_message, sizeof(nc->view.status_message),
+                 "Coordinates out of bounds");
+        return false;
+    }
+    if (color >= nc->view.palette_size)
+    {
+        copy_str(nc->view.status_message, sizeof(nc->view.status_message),
+                 "Invalid color selected");
+        return false;
+    }
+
+    ProtoPlacePixel req;
+    req.x = x;
+    req.y = y;
+    req.color = color;
+
+    uint8_t frame[PROTO_HEADER_SIZE + PROTO_PLACE_PIXEL_PAYLOAD_SIZE];
+    size_t n = proto_encode_place_pixel(frame, sizeof(frame), &req);
+    if (n == 0)
+    {
+        return false;
+    }
+
+    return enqueue_tx(nc, frame, n);
+}
+
+const NetClientView *net_client_get_view(const NetClient *nc)
+{
+    if (nc == NULL)
+    {
+        return NULL;
+    }
+    return &nc->view;
+}
+
+void net_client_clear_dirty(NetClient *nc)
+{
+    if (nc == NULL)
+    {
+        return;
+    }
+    nc->view.canvas_dirty = false;
+}
+
+bool net_client_get_pixel(const NetClient *nc, uint16_t x, uint16_t y, uint8_t *out_color)
+{
+    if (nc == NULL || out_color == NULL || nc->view.canvas_pixels == NULL || nc->canvas_buf == NULL)
+    {
+        return false;
+    }
+    if (x >= nc->view.canvas_width || y >= nc->view.canvas_height)
+    {
+        return false;
+    }
+    size_t idx = (size_t)y * (size_t)nc->view.canvas_width + (size_t)x;
+    if (idx >= nc->canvas_buf_cap)
+    {
+        return false;
+    }
+    *out_color = nc->canvas_buf[idx];
+    return true;
+}
+
+bool net_client_pop_event(NetClient *nc, NetEvent *out_event)
+{
+    if (nc == NULL || out_event == NULL || nc->ev_count == 0)
+    {
+        return false;
+    }
+    *out_event = nc->events[nc->ev_head];
+    nc->ev_head = (nc->ev_head + 1u) % NET_EVENT_QUEUE_CAP;
+    nc->ev_count--;
+    return true;
+}
+
+const char *net_state_str(NetState state)
+{
+    switch (state)
+    {
+    case NET_STATE_DISCONNECTED:
+        return "Disconnected";
+    case NET_STATE_CONNECTING:
+        return "Connecting";
+    case NET_STATE_HANDSHAKING:
+        return "Handshaking";
+    case NET_STATE_SYNCING:
+        return "Loading Canvas";
+    case NET_STATE_CONNECTED:
+        return "Connected";
+    case NET_STATE_ERROR:
+        return "Error";
+    default:
+        return "Unknown";
+    }
+}
