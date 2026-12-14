@@ -1,0 +1,215 @@
+#include <stdio.h>
+#include <string.h>
+
+#include "../common/protocol.h"
+#include "../server/canvas.h"
+#include "../server/game.h"
+
+#define MAX_SENT 32
+
+typedef struct
+{
+    int slot;
+    uint8_t type;
+    uint8_t payload[16];
+    size_t payload_len;
+} Sent;
+
+typedef struct
+{
+    Sent msgs[MAX_SENT];
+    int count;
+} Outbox;
+
+static int failures = 0;
+
+#define CHECK(cond)                                                     \
+    do                                                                  \
+    {                                                                   \
+        if (!(cond))                                                    \
+        {                                                               \
+            printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);      \
+            failures++;                                                 \
+        }                                                               \
+    } while (0)
+
+static void capture_send(void *net_ctx, int slot, const uint8_t *data, size_t len)
+{
+    Outbox *out = net_ctx;
+    ProtoFrameHeader hdr;
+    if (out->count >= MAX_SENT || !proto_decode_header(data, len, &hdr))
+    {
+        return;
+    }
+    Sent *s = &out->msgs[out->count++];
+    s->slot = slot;
+    s->type = hdr.type;
+    s->payload_len = len - PROTO_HEADER_SIZE;
+    memcpy(s->payload, data + PROTO_HEADER_SIZE,
+           s->payload_len < sizeof(s->payload) ? s->payload_len : sizeof(s->payload));
+}
+
+static bool send_hello(Game *g, int slot, uint8_t version)
+{
+    uint8_t buf[16];
+    ProtoHello h = {version};
+    size_t n = proto_encode_hello(buf, sizeof(buf), &h);
+    return game_on_message(g, slot, MSG_HELLO, buf + PROTO_HEADER_SIZE, n - PROTO_HEADER_SIZE, 0);
+}
+
+static bool send_place(Game *g, int slot, uint16_t x, uint16_t y, uint8_t color, uint64_t now)
+{
+    uint8_t buf[16];
+    ProtoPlacePixel p = {x, y, color};
+    size_t n = proto_encode_place_pixel(buf, sizeof(buf), &p);
+    return game_on_message(g, slot, MSG_PLACE_PIXEL, buf + PROTO_HEADER_SIZE, n - PROTO_HEADER_SIZE, now);
+}
+
+static uint8_t last_reject_reason(const Outbox *out)
+{
+    const Sent *s = &out->msgs[out->count - 1];
+    return s->type == MSG_PLACE_REJECT ? s->payload[0] : 0;
+}
+
+static void test_canvas(void)
+{
+    Canvas c;
+    CHECK(!canvas_init(&c, 0, 10));
+    CHECK(canvas_init(&c, 4, 3));
+    CHECK(canvas_get(&c, 3, 2) == 0);
+    CHECK(canvas_in_bounds(&c, 3, 2));
+    CHECK(!canvas_in_bounds(&c, 4, 0));
+    CHECK(!canvas_in_bounds(&c, 0, 3));
+    canvas_set(&c, 3, 2, 7);
+    CHECK(canvas_get(&c, 3, 2) == 7);
+    CHECK(c.pixels[2 * 4 + 3] == 7);
+    canvas_free(&c);
+    CHECK(c.pixels == NULL);
+}
+
+static void test_init_limits(void)
+{
+    Game g;
+    CHECK(!game_init(&g, 2048, 2048, 1000, NULL, NULL));
+    CHECK(!game_init(&g, 0, 16, 1000, NULL, NULL));
+    CHECK(game_init(&g, 1024, 1023, 1000, NULL, NULL));
+    game_free(&g);
+}
+
+static void test_handshake(void)
+{
+    Game g;
+    Outbox out = {0};
+    CHECK(game_init(&g, 16, 8, 5000, capture_send, &out));
+    game_on_connect(&g, 0);
+
+    CHECK(!send_hello(&g, 0, PROTO_VERSION + 1));
+    CHECK(out.count == 0);
+
+    CHECK(send_hello(&g, 0, PROTO_VERSION));
+    CHECK(out.count == 2);
+    CHECK(out.msgs[0].type == MSG_WELCOME && out.msgs[0].slot == 0);
+    ProtoWelcome w;
+    CHECK(proto_decode_welcome(out.msgs[0].payload, out.msgs[0].payload_len, &w));
+    CHECK(w.client_id == 1 && w.canvas_width == 16 && w.canvas_height == 8);
+    CHECK(w.cooldown_ms == 5000 && w.palette_size == PROTO_PALETTE_MAX);
+    CHECK(out.msgs[1].type == MSG_CANVAS_SNAPSHOT);
+    CHECK(out.msgs[1].payload_len == PROTO_SNAPSHOT_HEADER_SIZE + 16 * 8);
+
+    CHECK(!send_hello(&g, 0, PROTO_VERSION));
+
+    game_on_connect(&g, 1);
+    out.count = 0;
+    CHECK(send_hello(&g, 1, PROTO_VERSION));
+    CHECK(proto_decode_welcome(out.msgs[0].payload, out.msgs[0].payload_len, &w));
+    CHECK(w.client_id == 2);
+
+    CHECK(!game_on_message(&g, 0, MSG_WELCOME, NULL, 0, 0));
+    CHECK(!game_on_message(&g, 5, MSG_HELLO, NULL, 0, 0));
+    CHECK(!game_on_message(&g, -1, MSG_HELLO, NULL, 0, 0));
+    CHECK(!game_on_message(&g, MAX_CLIENTS, MSG_HELLO, NULL, 0, 0));
+    game_free(&g);
+}
+
+static void test_placement(void)
+{
+    Game g;
+    Outbox out = {0};
+    CHECK(game_init(&g, 16, 8, 5000, capture_send, &out));
+    game_on_connect(&g, 0);
+    game_on_connect(&g, 1);
+    game_on_connect(&g, 2);
+
+    CHECK(send_place(&g, 0, 1, 1, 3, 0));
+    CHECK(last_reject_reason(&out) == REJECT_PROTOCOL_ERROR);
+
+    send_hello(&g, 0, PROTO_VERSION);
+    send_hello(&g, 1, PROTO_VERSION);
+    out.count = 0;
+
+    CHECK(send_place(&g, 0, 16, 0, 3, 0));
+    CHECK(last_reject_reason(&out) == REJECT_OUT_OF_BOUNDS);
+    CHECK(send_place(&g, 0, 0, 8, 3, 0));
+    CHECK(last_reject_reason(&out) == REJECT_OUT_OF_BOUNDS);
+    CHECK(send_place(&g, 0, 0, 0, PROTO_PALETTE_MAX, 0));
+    CHECK(last_reject_reason(&out) == REJECT_INVALID_COLOR);
+    CHECK(game_on_message(&g, 0, MSG_PLACE_PIXEL, (const uint8_t *)"\0\0", 2, 0));
+    CHECK(last_reject_reason(&out) == REJECT_PROTOCOL_ERROR);
+
+    out.count = 0;
+    CHECK(send_place(&g, 0, 15, 7, 5, 1000));
+    CHECK(canvas_get(&g.canvas, 15, 7) == 5);
+    CHECK(out.count == 3);
+    CHECK(out.msgs[0].type == MSG_PLACE_ACK && out.msgs[0].slot == 0);
+    CHECK(out.msgs[1].type == MSG_PIXEL_UPDATE && out.msgs[1].slot == 0);
+    CHECK(out.msgs[2].type == MSG_PIXEL_UPDATE && out.msgs[2].slot == 1);
+    ProtoPixelUpdate upd;
+    CHECK(proto_decode_pixel_update(out.msgs[1].payload, out.msgs[1].payload_len, &upd));
+    CHECK(upd.x == 15 && upd.y == 7 && upd.color == 5 && upd.placed_by_client_id == 1);
+
+    out.count = 0;
+    CHECK(send_place(&g, 0, 0, 0, 1, 3000));
+    CHECK(out.count == 1 && last_reject_reason(&out) == REJECT_COOLDOWN);
+    ProtoPlaceReject rej;
+    CHECK(proto_decode_place_reject(out.msgs[0].payload, out.msgs[0].payload_len, &rej));
+    CHECK(rej.remaining_ms == 3000);
+    CHECK(canvas_get(&g.canvas, 0, 0) == 0);
+
+    out.count = 0;
+    CHECK(send_place(&g, 1, 0, 0, 2, 3000));
+    CHECK(out.count == 3 && out.msgs[0].type == MSG_PLACE_ACK);
+
+    out.count = 0;
+    CHECK(send_place(&g, 0, 0, 0, 1, 6000));
+    CHECK(out.count == 3 && out.msgs[0].type == MSG_PLACE_ACK);
+    CHECK(canvas_get(&g.canvas, 0, 0) == 1);
+
+    game_on_disconnect(&g, 1);
+    out.count = 0;
+    CHECK(send_place(&g, 0, 2, 2, 4, 20000));
+    CHECK(out.count == 2);
+    CHECK(!game_on_message(&g, 1, MSG_HELLO, NULL, 0, 0));
+
+    game_on_connect(&g, 1);
+    send_hello(&g, 1, PROTO_VERSION);
+    out.count = 0;
+    CHECK(send_place(&g, 1, 3, 3, 4, 20000));
+    CHECK(out.msgs[0].type == MSG_PLACE_ACK);
+    game_free(&g);
+}
+
+int main(void)
+{
+    test_canvas();
+    test_init_limits();
+    test_handshake();
+    test_placement();
+
+    if (failures == 0)
+    {
+        printf("all server logic tests passed\n");
+        return 0;
+    }
+    printf("%d check(s) failed\n", failures);
+    return 1;
+}
