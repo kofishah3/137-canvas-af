@@ -1,0 +1,208 @@
+#include "game.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "../common/protocol.h"
+
+static bool valid_slot(int slot)
+{
+    return slot >= 0 && slot < MAX_CLIENTS;
+}
+
+static void send_to(Game *g, int slot, const uint8_t *data, size_t len)
+{
+    if (len > 0 && g->send != NULL)
+    {
+        g->send(g->net_ctx, slot, data, len);
+    }
+}
+
+static void broadcast(Game *g, const uint8_t *data, size_t len)
+{
+    for (int i = 0; i < MAX_CLIENTS; i++)
+    {
+        if (g->clients[i].in_use && g->clients[i].joined)
+        {
+            send_to(g, i, data, len);
+        }
+    }
+}
+
+static void send_reject(Game *g, int slot, uint8_t reason, uint32_t remaining_ms)
+{
+    ProtoPlaceReject rej = {reason, remaining_ms};
+    uint8_t buf[PROTO_HEADER_SIZE + PROTO_PLACE_REJECT_PAYLOAD_SIZE];
+    send_to(g, slot, buf, proto_encode_place_reject(buf, sizeof(buf), &rej));
+}
+
+static uint32_t assign_client_id(Game *g)
+{
+    if (g->next_client_id == 0)
+    {
+        g->next_client_id = 1;
+    }
+    return g->next_client_id++;
+}
+
+static bool handle_hello(Game *g, int slot, const uint8_t *payload, size_t payload_len)
+{
+    ClientState *cl = &g->clients[slot];
+    ProtoHello hello;
+
+    if (cl->joined)
+    {
+        return false;
+    }
+    if (!proto_decode_hello(payload, payload_len, &hello) || hello.proto_version != PROTO_VERSION)
+    {
+        return false;
+    }
+
+    ProtoWelcome welcome = {
+        .client_id = assign_client_id(g),
+        .canvas_width = g->canvas.width,
+        .canvas_height = g->canvas.height,
+        .cooldown_ms = g->cooldown_ms,
+        .palette_size = g->palette_size,
+    };
+    uint8_t buf[PROTO_HEADER_SIZE + PROTO_WELCOME_PAYLOAD_SIZE];
+    size_t welcome_len = proto_encode_welcome(buf, sizeof(buf), &welcome);
+    size_t snapshot_len = proto_encode_canvas_snapshot(g->snapshot_buf, g->snapshot_cap,
+                                                       g->canvas.width, g->canvas.height,
+                                                       g->canvas.pixels);
+    if (welcome_len == 0 || snapshot_len == 0)
+    {
+        return false;
+    }
+
+    cl->id = welcome.client_id;
+    send_to(g, slot, buf, welcome_len);
+    send_to(g, slot, g->snapshot_buf, snapshot_len);
+    cl->joined = true;
+    return true;
+}
+
+static bool handle_place_pixel(Game *g, int slot, const uint8_t *payload, size_t payload_len,
+                               uint64_t now_ms)
+{
+    ClientState *cl = &g->clients[slot];
+    ProtoPlacePixel req;
+
+    if (!cl->joined || !proto_decode_place_pixel(payload, payload_len, &req))
+    {
+        send_reject(g, slot, REJECT_PROTOCOL_ERROR, 0);
+        return true;
+    }
+    if (!canvas_in_bounds(&g->canvas, req.x, req.y))
+    {
+        send_reject(g, slot, REJECT_OUT_OF_BOUNDS, 0);
+        return true;
+    }
+    if (req.color >= g->palette_size)
+    {
+        send_reject(g, slot, REJECT_INVALID_COLOR, 0);
+        return true;
+    }
+    if (now_ms < cl->next_place_ms)
+    {
+        send_reject(g, slot, REJECT_COOLDOWN, (uint32_t)(cl->next_place_ms - now_ms));
+        return true;
+    }
+
+    canvas_set(&g->canvas, req.x, req.y, req.color);
+    cl->next_place_ms = now_ms + g->cooldown_ms;
+
+    ProtoPlaceAck ack = {g->cooldown_ms};
+    uint8_t ack_buf[PROTO_HEADER_SIZE + PROTO_PLACE_ACK_PAYLOAD_SIZE];
+    send_to(g, slot, ack_buf, proto_encode_place_ack(ack_buf, sizeof(ack_buf), &ack));
+
+    ProtoPixelUpdate upd = {req.x, req.y, req.color, cl->id};
+    uint8_t upd_buf[PROTO_HEADER_SIZE + PROTO_PIXEL_UPDATE_PAYLOAD_SIZE];
+    broadcast(g, upd_buf, proto_encode_pixel_update(upd_buf, sizeof(upd_buf), &upd));
+    return true;
+}
+
+bool game_init(Game *g, uint16_t width, uint16_t height, uint32_t cooldown_ms,
+               SendFn send, void *net_ctx)
+{
+    if (g == NULL)
+    {
+        return false;
+    }
+    memset(g, 0, sizeof(*g));
+
+    size_t pixel_count = (size_t)width * (size_t)height;
+    if (pixel_count > (size_t)PROTO_MAX_PAYLOAD_SIZE - PROTO_SNAPSHOT_HEADER_SIZE)
+    {
+        return false;
+    }
+    if (!canvas_init(&g->canvas, width, height))
+    {
+        return false;
+    }
+
+    g->snapshot_cap = PROTO_HEADER_SIZE + PROTO_SNAPSHOT_HEADER_SIZE + pixel_count;
+    g->snapshot_buf = malloc(g->snapshot_cap);
+    if (g->snapshot_buf == NULL)
+    {
+        canvas_free(&g->canvas);
+        return false;
+    }
+
+    g->next_client_id = 1;
+    g->cooldown_ms = cooldown_ms;
+    g->palette_size = (uint8_t)PROTO_PALETTE_MAX;
+    g->send = send;
+    g->net_ctx = net_ctx;
+    return true;
+}
+
+void game_free(Game *g)
+{
+    if (g == NULL)
+    {
+        return;
+    }
+    free(g->snapshot_buf);
+    canvas_free(&g->canvas);
+    memset(g, 0, sizeof(*g));
+}
+
+void game_on_connect(Game *g, int slot)
+{
+    if (g == NULL || !valid_slot(slot))
+    {
+        return;
+    }
+    memset(&g->clients[slot], 0, sizeof(g->clients[slot]));
+    g->clients[slot].in_use = true;
+}
+
+void game_on_disconnect(Game *g, int slot)
+{
+    if (g == NULL || !valid_slot(slot))
+    {
+        return;
+    }
+    memset(&g->clients[slot], 0, sizeof(g->clients[slot]));
+}
+
+bool game_on_message(Game *g, int slot, uint8_t type,
+                     const uint8_t *payload, size_t payload_len, uint64_t now_ms)
+{
+    if (g == NULL || !valid_slot(slot) || !g->clients[slot].in_use)
+    {
+        return false;
+    }
+
+    switch (type)
+    {
+    case MSG_HELLO:
+        return handle_hello(g, slot, payload, payload_len);
+    case MSG_PLACE_PIXEL:
+        return handle_place_pixel(g, slot, payload, payload_len, now_ms);
+    default:
+        return false;
+    }
+}

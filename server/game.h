@@ -1,0 +1,46 @@
+#ifndef GAME_H
+#define GAME_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "canvas.h"
+
+#define MAX_CLIENTS 64
+#define GAME_DEFAULT_WIDTH 256u
+#define GAME_DEFAULT_HEIGHT 256u
+#define GAME_DEFAULT_COOLDOWN_MS 5000u
+
+typedef void (*SendFn)(void *net_ctx, int slot, const uint8_t *data, size_t len);
+
+typedef struct
+{
+    bool in_use;
+    bool joined;
+    uint32_t id;
+    uint64_t next_place_ms;
+} ClientState;
+
+typedef struct
+{
+    Canvas canvas;
+    ClientState clients[MAX_CLIENTS];
+    uint32_t next_client_id;
+    uint32_t cooldown_ms;
+    uint8_t palette_size;
+    uint8_t *snapshot_buf;
+    size_t snapshot_cap;
+    SendFn send;
+    void *net_ctx;
+} Game;
+
+bool game_init(Game *g, uint16_t width, uint16_t height, uint32_t cooldown_ms,
+               SendFn send, void *net_ctx);
+void game_free(Game *g);
+void game_on_connect(Game *g, int slot);
+void game_on_disconnect(Game *g, int slot);
+bool game_on_message(Game *g, int slot, uint8_t type,
+                     const uint8_t *payload, size_t payload_len, uint64_t now_ms);
+
+#endif
