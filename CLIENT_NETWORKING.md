@@ -1,8 +1,8 @@
 # Client Networking Guide (`client/net_client.h`)
 
-This document describes the **TCP wire protocol** and **GUI C API** used by the **Client Networking**. It is meant as a reference so server and GUI teammates can see exactly what the client sends, expects to receive, and exposes.
+This document describes the **TCP wire protocol**, **UDP autodiscovery protocol**, and **GUI C API** used by the **Client Networking** module. It is meant as a reference so server and GUI can see exactly what the client sends, expects to receive, and exposes.
 
-> **Note on Autodiscovery:** Right now the client connects directly via `net_client_connect(nc, host, port)` (e.g., `"127.0.0.1"`, `7777`).
+> **Autodiscovery & Direct Connect:** Call `net_client_discover(nc, 0)` to automatically find the server on the LAN (no IP typing needed), or `net_client_connect(nc, host, port)` to connect directly to a known IP/port.
 
 ---
 
@@ -11,7 +11,7 @@ This document describes the **TCP wire protocol** and **GUI C API** used by the 
 | File                                      | Description                                                                                        |
 | :---------------------------------------- | :------------------------------------------------------------------------------------------------- |
 | `client/net_client.h`                     | Public non-blocking C API for the Raylib GUI (safe to include with `raylib.h` on Windows).         |
-| `client/net_client.c`                     | Non-blocking TCP client socket, framing, handshake, snapshot sync, send queue, and error handling. |
+| `client/net_client.c`                     | Non-blocking TCP client socket, UDP autodiscovery, framing, handshake, snapshot sync, send queue, and error handling. |
 | `common/protocol.h` / `common/protocol.c` | Wire constants, message types, 16-color default palette, and big-endian encode/decode helpers.     |
 | `common/net_compat.h`                     | Cross-platform Winsock2 / POSIX socket helpers (included only in networking `.c` files).           |
 
@@ -105,26 +105,56 @@ This document describes the **TCP wire protocol** and **GUI C API** used by the 
 
 ---
 
-## 3. GUI Integration Guide (Raylib Reference)
+## 3. UDP Server Autodiscovery Protocol (Server Reference)
+
+Allows clients to locate the server on the LAN without typing an IP address.
+
+- **Default UDP discovery port:** `7779` (`PROTO_DEFAULT_DISCOVERY_PORT`)
+- **Behavior:** While in `NET_STATE_DISCOVERING`, the client sends a `DISCOVER_REQ` UDP datagram every `500 ms` (up to `10 s` timeout) to both `255.255.255.255:7779` (LAN broadcast) and `127.0.0.1:7779` (localhost testing).
+- **What the server needs to do:** Listen on UDP port `7779`. When a valid `DISCOVER_REQ` arrives with matching `proto_version`, reply directly (unicast) to the sender's `sockaddr_in` with `DISCOVER_REPLY` containing the server's TCP port. The client reads the server IP from `recvfrom()` and automatically opens the TCP connection.
+
+### `DISCOVER_REQ` (`Client -> Server Broadcast`) — 6 bytes
+
+| Offset | Size | Field           | Type      | Description                              |
+| :----: | :--: | :-------------- | :-------- | :--------------------------------------- |
+|  `0`   |  4   | `magic`         | `char[4]` | ASCII `"CNVS"` (`0x43 0x4E 0x56 0x53`)   |
+|  `4`   |  1   | `type`          | `uint8_t` | `DISCOVER_REQ` (`0x01`)                  |
+|  `5`   |  1   | `proto_version` | `uint8_t` | Protocol version (`PROTO_VERSION = 1`)   |
+
+### `DISCOVER_REPLY` (`Server -> Client Unicast`) — 8 bytes
+
+| Offset | Size | Field           | Type            | Description                              |
+| :----: | :--: | :-------------- | :-------------- | :--------------------------------------- |
+|  `0`   |  4   | `magic`         | `char[4]`       | ASCII `"CNVS"` (`0x43 0x4E 0x56 0x53`)   |
+|  `4`   |  1   | `type`          | `uint8_t`       | `DISCOVER_REPLY` (`0x02`)                |
+|  `5`   |  1   | `proto_version` | `uint8_t`       | Protocol version (`PROTO_VERSION = 1`)   |
+|  `6`   |  2   | `tcp_port`      | `uint16_t` (BE) | Server's TCP port (e.g., `7777`, `> 0`)  |
+
+> **Server can reuse:** `proto_decode_discover_req()` and `proto_encode_discover_reply()` are ready to use in `common/protocol.h` / `common/protocol.c`.
+
+---
+
+## 4. GUI Integration Guide (Raylib Reference)
 
 `client/net_client.h` is **non-blocking** and safe to `#include` alongside `"raylib.h"` (it never pulls in `<winsock2.h>` / `<windows.h>`).
 
 ### Key Functions
 
 - `NetClient *net_client_create(void)` / `void net_client_destroy(NetClient *nc)` — lifecycle.
-- `bool net_client_connect(NetClient *nc, const char *host, uint16_t port)` — starts a non-blocking TCP connection (can also be called again to reconnect).
-- `void net_client_disconnect(NetClient *nc)` — closes the connection cleanly.
-- `void net_client_poll(NetClient *nc, uint32_t dt_ms)` — call **once per frame**. Drives connecting, handshaking, sending, receiving, canvas updates, and the cooldown countdown without blocking Raylib.
+- `bool net_client_discover(NetClient *nc, uint16_t discovery_port)` — starts non-blocking UDP server autodiscovery (pass `0` to use default port `7779`) and automatically connects over TCP once a server replies.
+- `bool net_client_connect(NetClient *nc, const char *host, uint16_t port)` — starts a non-blocking TCP connection directly to `host:port` (can also be called again to reconnect).
+- `void net_client_disconnect(NetClient *nc)` — closes the connection (or cancels discovery) cleanly.
+- `void net_client_poll(NetClient *nc, uint32_t dt_ms)` — call **once per frame**. Drives discovery, connecting, handshaking, sending, receiving, canvas updates, and the cooldown countdown without blocking Raylib.
 - `bool net_client_send_pixel(NetClient *nc, uint16_t x, uint16_t y, uint8_t color)` — queues a pixel placement request.
 - `const NetClientView *net_client_get_view(const NetClient *nc)` — read-only struct containing:
-  - `state` (`NET_STATE_DISCONNECTED`, `CONNECTING`, `HANDSHAKING`, `SYNCING`, `CONNECTED`, `ERROR`)
+  - `state` (`NET_STATE_DISCONNECTED`, `DISCOVERING`, `CONNECTING`, `HANDSHAKING`, `SYNCING`, `CONNECTED`, `ERROR`)
   - `client_id`, `server_ip`, `tcp_port`
   - `canvas_width`, `canvas_height`, `canvas_pixels` (row-major `uint8_t` palette indices), `canvas_dirty`, `palette_size`
   - `cooldown_duration_ms`, `cooldown_remaining_ms` (counts down automatically every frame)
   - `status_message`, `last_error`
 - `void net_client_clear_dirty(NetClient *nc)` — call after re-rendering/uploading the canvas texture.
 - `bool net_client_get_pixel(const NetClient *nc, uint16_t x, uint16_t y, uint8_t *out_color)` — bounds-checked pixel read.
-- `bool net_client_pop_event(NetClient *nc, NetEvent *out_event)` — optional discrete event queue (`NET_EVENT_CONNECTED`, `SNAPSHOT_RECEIVED`, `PIXEL_UPDATE`, `PLACE_ACK`, `PLACE_REJECT`, `DISCONNECTED`, `ERROR`).
+- `bool net_client_pop_event(NetClient *nc, NetEvent *out_event)` — optional discrete event queue (`NET_EVENT_SERVER_FOUND`, `CONNECTED`, `SNAPSHOT_RECEIVED`, `PIXEL_UPDATE`, `PLACE_ACK`, `PLACE_REJECT`, `DISCONNECTED`, `ERROR`).
 
 ### Default Palette (`PROTO_DEFAULT_PALETTE`)
 

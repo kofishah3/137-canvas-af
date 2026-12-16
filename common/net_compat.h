@@ -131,6 +131,22 @@ static inline int net_set_nosigpipe(net_socket_t sock)
 #endif
 }
 
+static inline int net_set_broadcast(net_socket_t sock, int enabled)
+{
+    int flag = enabled ? 1 : 0;
+#ifdef _WIN32
+    return (setsockopt(sock, SOL_SOCKET, SO_BROADCAST,
+                       (const char *)&flag, (int)sizeof(flag)) == 0)
+               ? 0
+               : -1;
+#else
+    return (setsockopt(sock, SOL_SOCKET, SO_BROADCAST,
+                       &flag, (socklen_t)sizeof(flag)) == 0)
+               ? 0
+               : -1;
+#endif
+}
+
 static inline int net_last_error(void)
 {
 #ifdef _WIN32
@@ -217,6 +233,38 @@ static inline int net_recv(net_socket_t sock, void *buf, size_t len)
     return recv(sock, (char *)buf, chunk, 0);
 #else
     ssize_t n = recv(sock, buf, (size_t)chunk, 0);
+    return (n < 0) ? -1 : (int)n;
+#endif
+}
+
+static inline int net_sendto(net_socket_t sock, const void *buf, size_t len,
+                             const struct sockaddr *dst, net_socklen_t dst_len)
+{
+    if (len == 0)
+    {
+        return 0;
+    }
+    int chunk = (len > (size_t)INT_MAX) ? INT_MAX : (int)len;
+#ifdef _WIN32
+    return sendto(sock, (const char *)buf, chunk, 0, dst, dst_len);
+#else
+    ssize_t n = sendto(sock, buf, (size_t)chunk, 0, dst, dst_len);
+    return (n < 0) ? -1 : (int)n;
+#endif
+}
+
+static inline int net_recvfrom(net_socket_t sock, void *buf, size_t len,
+                               struct sockaddr *src, net_socklen_t *src_len)
+{
+    if (len == 0)
+    {
+        return 0;
+    }
+    int chunk = (len > (size_t)INT_MAX) ? INT_MAX : (int)len;
+#ifdef _WIN32
+    return recvfrom(sock, (char *)buf, chunk, 0, src, src_len);
+#else
+    ssize_t n = recvfrom(sock, buf, (size_t)chunk, 0, src, src_len);
     return (n < 0) ? -1 : (int)n;
 #endif
 }

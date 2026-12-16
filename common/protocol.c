@@ -325,3 +325,76 @@ const char *proto_reject_reason_str(uint8_t reason)
         return "unknown rejection reason";
     }
 }
+
+static bool has_discovery_magic(const uint8_t *src)
+{
+    return src[0] == (uint8_t)PROTO_DISCOVERY_MAGIC_0 &&
+           src[1] == (uint8_t)PROTO_DISCOVERY_MAGIC_1 &&
+           src[2] == (uint8_t)PROTO_DISCOVERY_MAGIC_2 &&
+           src[3] == (uint8_t)PROTO_DISCOVERY_MAGIC_3;
+}
+
+size_t proto_encode_discover_req(uint8_t *dst, size_t dst_cap, const ProtoDiscoverReq *msg)
+{
+    if (dst == NULL || msg == NULL || dst_cap < PROTO_DISCOVER_REQ_SIZE)
+    {
+        return 0;
+    }
+    dst[0] = (uint8_t)PROTO_DISCOVERY_MAGIC_0;
+    dst[1] = (uint8_t)PROTO_DISCOVERY_MAGIC_1;
+    dst[2] = (uint8_t)PROTO_DISCOVERY_MAGIC_2;
+    dst[3] = (uint8_t)PROTO_DISCOVERY_MAGIC_3;
+    dst[4] = (uint8_t)DISCOVER_REQ;
+    dst[5] = msg->proto_version;
+    return PROTO_DISCOVER_REQ_SIZE;
+}
+
+bool proto_decode_discover_req(const uint8_t *src, size_t src_len, ProtoDiscoverReq *out)
+{
+    if (src == NULL || out == NULL || src_len != PROTO_DISCOVER_REQ_SIZE)
+    {
+        return false;
+    }
+    if (!has_discovery_magic(src) || src[4] != (uint8_t)DISCOVER_REQ)
+    {
+        return false;
+    }
+    out->proto_version = src[5];
+    return true;
+}
+
+size_t proto_encode_discover_reply(uint8_t *dst, size_t dst_cap, const ProtoDiscoverReply *msg)
+{
+    if (dst == NULL || msg == NULL || dst_cap < PROTO_DISCOVER_REPLY_SIZE || msg->tcp_port == 0)
+    {
+        return 0;
+    }
+    dst[0] = (uint8_t)PROTO_DISCOVERY_MAGIC_0;
+    dst[1] = (uint8_t)PROTO_DISCOVERY_MAGIC_1;
+    dst[2] = (uint8_t)PROTO_DISCOVERY_MAGIC_2;
+    dst[3] = (uint8_t)PROTO_DISCOVERY_MAGIC_3;
+    dst[4] = (uint8_t)DISCOVER_REPLY;
+    dst[5] = msg->proto_version;
+    proto_write_u16(dst + 6, msg->tcp_port);
+    return PROTO_DISCOVER_REPLY_SIZE;
+}
+
+bool proto_decode_discover_reply(const uint8_t *src, size_t src_len, ProtoDiscoverReply *out)
+{
+    if (src == NULL || out == NULL || src_len != PROTO_DISCOVER_REPLY_SIZE)
+    {
+        return false;
+    }
+    if (!has_discovery_magic(src) || src[4] != (uint8_t)DISCOVER_REPLY)
+    {
+        return false;
+    }
+    uint16_t port = proto_read_u16(src + 6);
+    if (port == 0)
+    {
+        return false;
+    }
+    out->proto_version = src[5];
+    out->tcp_port = port;
+    return true;
+}

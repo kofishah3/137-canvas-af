@@ -15,9 +15,18 @@
 /* Protocol defaults & limits */
 #define PROTO_VERSION 1u
 #define PROTO_DEFAULT_TCP_PORT 7777u
+#define PROTO_DEFAULT_DISCOVERY_PORT 7779u
 #define PROTO_HEADER_SIZE 5u
 #define PROTO_MAX_PAYLOAD_SIZE (1024u * 1024u)
 #define PROTO_PALETTE_MAX 16u
+
+/* UDP server autodiscovery constants */
+#define PROTO_DISCOVERY_MAGIC_0 'C'
+#define PROTO_DISCOVERY_MAGIC_1 'N'
+#define PROTO_DISCOVERY_MAGIC_2 'V'
+#define PROTO_DISCOVERY_MAGIC_3 'S'
+#define PROTO_DISCOVER_REQ_SIZE 6u
+#define PROTO_DISCOVER_REPLY_SIZE 8u
 
 /* Fixed payload sizes (bytes, excluding 5-byte frame header) */
 #define PROTO_HELLO_PAYLOAD_SIZE 1u
@@ -152,5 +161,29 @@ bool proto_decode_place_reject(const uint8_t *payload, size_t payload_len, Proto
 
 /* Human-readable string for rejection reasons */
 const char *proto_reject_reason_str(uint8_t reason);
+
+/* UDP server autodiscovery packet types & structs */
+typedef enum
+{
+    DISCOVER_REQ = 0x01,
+    DISCOVER_REPLY = 0x02
+} ProtoDiscoverType;
+
+typedef struct
+{
+    uint8_t proto_version;
+} ProtoDiscoverReq;
+
+typedef struct
+{
+    uint8_t proto_version;
+    uint16_t tcp_port;
+} ProtoDiscoverReply;
+
+/* UDP discovery packet encoders/decoders (return bytes written or 0 on error) */
+size_t proto_encode_discover_req(uint8_t *dst, size_t dst_cap, const ProtoDiscoverReq *msg);
+bool proto_decode_discover_req(const uint8_t *src, size_t src_len, ProtoDiscoverReq *out);
+size_t proto_encode_discover_reply(uint8_t *dst, size_t dst_cap, const ProtoDiscoverReply *msg);
+bool proto_decode_discover_reply(const uint8_t *src, size_t src_len, ProtoDiscoverReply *out);
 
 #endif /* PROTOCOL_H */

@@ -19,6 +19,7 @@ typedef struct NetClient NetClient;
 typedef enum
 {
     NET_STATE_DISCONNECTED = 0, // Not connected (initial state or after disconnect)
+    NET_STATE_DISCOVERING,      // Broadcasting UDP probes to find server on LAN
     NET_STATE_CONNECTING,       // Non-blocking TCP connect in progress
     NET_STATE_HANDSHAKING,      // Sent MSG_HELLO, waiting for MSG_WELCOME
     NET_STATE_SYNCING,          // Received MSG_WELCOME, waiting for MSG_CANVAS_SNAPSHOT
@@ -30,6 +31,7 @@ typedef enum
 typedef enum
 {
     NET_EVENT_NONE = 0,
+    NET_EVENT_SERVER_FOUND,      // Autodiscovery found a server (starting TCP connect)
     NET_EVENT_CONNECTED,         // Handshake complete (client_id assigned)
     NET_EVENT_SNAPSHOT_RECEIVED, // Initial (or full) canvas snapshot loaded
     NET_EVENT_PIXEL_UPDATE,      // A pixel on the canvas changed
@@ -44,6 +46,11 @@ typedef struct
     NetEventType type;
     union
     {
+        struct
+        {
+            char server_ip[64];
+            uint16_t tcp_port;
+        } discovered;
         struct
         {
             uint32_t client_id;
@@ -100,6 +107,13 @@ typedef struct
 /* Create / destroy client networking instance (initializes platform sockets) */
 NetClient *net_client_create(void);
 void net_client_destroy(NetClient *nc);
+
+/*
+   Broadcast UDP discovery probes on the LAN and automatically connect over TCP
+   once a server replies. Pass discovery_port == 0 to use PROTO_DEFAULT_DISCOVERY_PORT (7779).
+   Non-blocking: driven by net_client_poll().
+ */
+bool net_client_discover(NetClient *nc, uint16_t discovery_port);
 
 /*
    Start a non-blocking TCP connection to host:port (IPv4 address or hostname).
