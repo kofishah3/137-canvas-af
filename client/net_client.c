@@ -521,7 +521,7 @@ static void send_discovery_probes(NetClient *nc)
         return;
     }
 
-    // Probe LAN broadcast AND localhost
+    /* Also probe loopback so single-machine testing works without a LAN route. */
     struct sockaddr_in dst;
     memset(&dst, 0, sizeof(dst));
     dst.sin_family = AF_INET;
@@ -560,7 +560,7 @@ static void poll_discovering(NetClient *nc, uint32_t dt_ms)
     int ready = select(nfds, &rfds, NULL, NULL, &tv);
     if (ready > 0 && FD_ISSET(nc->disc_sock, &rfds))
     {
-        for (;;)
+        for (int reads = 0; reads < 64; reads++)
         {
             uint8_t buf[64];
             struct sockaddr_in from;
