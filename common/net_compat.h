@@ -1,10 +1,4 @@
-/*
-   Cross-platform TCP socket compatibility helpers (Windows Winsock2 & POSIX).
-
-   IMPORTANT: On Windows, this header includes <winsock2.h> (which pulls in
-   <windows.h>). Only include this in networking .c files—never alongside
-   "raylib.h" in GUI files, to avoid Win32/Raylib symbol name collisions.
- */
+/* Pulls in <windows.h> on Windows: never include alongside "raylib.h" (symbol collisions). */
 #ifndef NET_COMPAT_H
 #define NET_COMPAT_H
 
@@ -269,4 +263,4 @@ static inline int net_recvfrom(net_socket_t sock, void *buf, size_t len,
 #endif
 }
 
-#endif /* NET_COMPAT_H */
+#endif

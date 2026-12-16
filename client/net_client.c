@@ -1,7 +1,3 @@
-/*
-   Non-blocking TCP client implementation with stream framing, handshake,
-   canvas snapshot synchronization, pixel placement, and error recovery.
-*/
 #include "net_client.h"
 #include "../common/net_compat.h"
 
@@ -27,35 +23,28 @@ struct NetClient
 {
     net_socket_t sock;
 
-    /* UDP socket used only while state == NET_STATE_DISCOVERING */
     net_socket_t disc_sock;
     uint16_t disc_port;
     uint32_t disc_probe_elapsed_ms;
 
-    /* Owned canvas buffer (exposed as const pointer via view.canvas_pixels) */
     uint8_t *canvas_buf;
     size_t canvas_buf_cap;
 
-    /* Receive stream buffer (handles partial & coalesced TCP reads) */
     uint8_t *rx_buf;
     size_t rx_len;
     size_t rx_cap;
 
-    /* Transmit queue buffer (handles partial non-blocking TCP sends) */
     uint8_t *tx_buf;
     size_t tx_len;
     size_t tx_cap;
 
-    /* Timers (in milliseconds, ticked by dt_ms in net_client_poll) */
     uint32_t state_elapsed_ms;
 
-    /* Ring buffer of discrete events for optional GUI consumption */
     NetEvent events[NET_EVENT_QUEUE_CAP];
     size_t ev_head;
     size_t ev_tail;
     size_t ev_count;
 
-    /* Public read-only view */
     NetClientView view;
 };
 
@@ -307,10 +296,7 @@ static bool handle_welcome(NetClient *nc, const uint8_t *payload, size_t payload
         return false;
     }
 
-    /*
-      Do not publish canvas_width/canvas_height until MSG_CANVAS_SNAPSHOT
-      allocates and populates canvas_buf, preventing out-of-bounds reads on reconnect.
-    */
+    /* Canvas size is published by the snapshot handler, after canvas_buf is resized. */
     nc->view.client_id = w.client_id;
     nc->view.cooldown_duration_ms = w.cooldown_ms;
     nc->view.cooldown_remaining_ms = 0;
@@ -398,7 +384,6 @@ static bool handle_pixel_update(NetClient *nc, const uint8_t *payload, size_t pa
 {
     if (nc->view.state != NET_STATE_CONNECTED || nc->canvas_buf == NULL)
     {
-        /* Ignore updates before initial snapshot if server broadcasts eagerly */
         return true;
     }
 
@@ -410,12 +395,10 @@ static bool handle_pixel_update(NetClient *nc, const uint8_t *payload, size_t pa
     }
     if (upd.x >= nc->view.canvas_width || upd.y >= nc->view.canvas_height)
     {
-        /* Guard against out-of-bounds write without crashing */
         return true;
     }
     if (upd.color >= nc->view.palette_size || upd.color >= PROTO_PALETTE_MAX)
     {
-        /* Guard against invalid palette index from server */
         return true;
     }
 
@@ -517,7 +500,6 @@ static bool dispatch_frame(NetClient *nc, uint8_t type, const uint8_t *payload, 
     case MSG_PLACE_REJECT:
         return handle_place_reject(nc, payload, payload_len);
     default:
-        /* Ignore unknown message types cleanly if framing is valid */
         return true;
     }
 }
@@ -724,7 +706,6 @@ static void poll_read_and_parse(NetClient *nc)
         size_t space = (nc->rx_len < NET_RX_MAX_CAP) ? (NET_RX_MAX_CAP - nc->rx_len) : 0u;
         if (space == 0u)
         {
-            // Buffer full: stop reading so the frame parser below can drain complete frames */
             break;
         }
 
@@ -770,7 +751,6 @@ static void poll_read_and_parse(NetClient *nc)
         }
     }
 
-    /* Extract and dispatch all complete TCP frames currently buffered */
     size_t offset = 0;
     while (nc->rx_len - offset >= PROTO_HEADER_SIZE)
     {
@@ -786,7 +766,6 @@ static void poll_read_and_parse(NetClient *nc)
         size_t frame_size = (size_t)PROTO_HEADER_SIZE + (size_t)hdr.payload_len;
         if (nc->rx_len - offset < frame_size)
         {
-            /* Incomplete frame; wait for remaining bytes on future poll */
             if (!ensure_rx_capacity(nc, frame_size))
             {
                 fail_connection(nc, "Out of memory growing receive buffer", false);
@@ -947,7 +926,6 @@ bool net_client_connect(NetClient *nc, const char *host, uint16_t port)
         return false;
     }
 
-    // Clean up any previous connection and notify GUI if one was active
     bool had_active = (nc->sock != NET_INVALID_SOCKET);
     close_transport(nc);
     if (had_active)
@@ -985,7 +963,6 @@ bool net_client_connect(NetClient *nc, const char *host, uint16_t port)
         return false;
     }
 
-    /* Record resolved IPv4 string so GUI / future UDP module can read it */
     struct sockaddr_in sin;
     memset(&sin, 0, sizeof(sin));
     if (res->ai_addrlen >= sizeof(sin))
@@ -1075,7 +1052,6 @@ void net_client_poll(NetClient *nc, uint32_t dt_ms)
         return;
     }
 
-    /* tick client-side cooldown display timer */
     if (nc->view.cooldown_remaining_ms > 0)
     {
         if (dt_ms >= nc->view.cooldown_remaining_ms)
@@ -1115,7 +1091,6 @@ void net_client_poll(NetClient *nc, uint32_t dt_ms)
         }
     }
 
-    /* Flush any pending outgoing bytes first */
     if (nc->tx_len > 0)
     {
         if (!flush_tx(nc))
@@ -1124,7 +1099,6 @@ void net_client_poll(NetClient *nc, uint32_t dt_ms)
         }
     }
 
-    /* Check if socket has readable bytes */
     fd_set rfds;
     FD_ZERO(&rfds);
     FD_SET(nc->sock, &rfds);

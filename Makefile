@@ -37,15 +37,23 @@ else
     RAYLIB_LIBS   += -lm
 endif
 
-.PHONY: all server client clean
+SERVER_LOGIC = $(filter-out server/main.c,$(SERVER))
+
+.PHONY: all server client test clean
 
 all: server client
 
 server: bin/server$(EXE)
 client: bin/client$(EXE)
 
+test: bin/test_game$(EXE)
+	./bin/test_game$(EXE)
+
 bin/server$(EXE): $(SERVER) $(COMMON) $(HEADERS) | bin
 	$(CC) $(CFLAGS) $(SERVER) $(COMMON) -o $@ $(NET_LIBS)
+
+bin/test_game$(EXE): tests/test_game.c $(SERVER_LOGIC) $(COMMON) $(HEADERS) | bin
+	$(CC) $(CFLAGS) tests/test_game.c $(SERVER_LOGIC) $(COMMON) -o $@
 
 bin/client$(EXE): $(CLIENT) $(COMMON) $(HEADERS) | bin
 	$(CC) $(CFLAGS) $(RAYLIB_CFLAGS) $(CLIENT) $(COMMON) -o $@ $(RAYLIB_LIBS) $(NET_LIBS)
