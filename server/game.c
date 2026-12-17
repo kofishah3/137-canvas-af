@@ -297,6 +297,77 @@ static bool handle_place_pixel(Game *g, int slot, const uint8_t *payload, size_t
     return true;
 }
 
+static void send_admin_result(Game *g, int slot, uint8_t action, uint8_t result)
+{
+    ProtoAdminReply reply = {action, result};
+    uint8_t buf[PROTO_HEADER_SIZE + PROTO_ADMIN_RESULT_PAYLOAD_SIZE];
+    send_to(g, slot, buf, proto_encode_admin_result(buf, sizeof(buf), &reply));
+}
+
+static void apply_rules(Game *g, uint8_t pixel_budget, uint32_t refill_ms, uint64_t now_ms)
+{
+    g->pixel_budget = pixel_budget;
+    g->cooldown_ms = refill_ms;
+    memset(g->remembered_budgets, 0, sizeof(g->remembered_budgets));
+    for (int i = 0; i < MAX_CLIENTS; i++)
+    {
+        g->clients[i].budget_full_ms = 0;
+        if (g->clients[i].joined)
+        {
+            send_budget(g, i, now_ms);
+        }
+    }
+}
+
+static void clear_canvas(Game *g)
+{
+    canvas_clear(&g->canvas);
+    g->unsaved_changes = true;
+    size_t len = proto_encode_canvas_snapshot(g->snapshot_buf, g->snapshot_cap, g->canvas.width,
+                                              g->canvas.height, g->canvas.pixels);
+    broadcast(g, g->snapshot_buf, len);
+}
+
+static bool handle_admin(Game *g, int slot, const uint8_t *payload, size_t payload_len,
+                         uint64_t now_ms)
+{
+    ClientState *cl = &g->clients[slot];
+    ProtoAdmin req;
+
+    if (!cl->joined || !proto_decode_admin(payload, payload_len, &req))
+    {
+        return false;
+    }
+    if (g->admin_pin[0] == '\0')
+    {
+        send_admin_result(g, slot, req.action, ADMIN_DISABLED);
+        return true;
+    }
+    if (strcmp(req.pin, g->admin_pin) != 0)
+    {
+        cl->wrong_pins++;
+        send_admin_result(g, slot, req.action, ADMIN_WRONG_PIN);
+        return cl->wrong_pins < GAME_MAX_WRONG_PINS;
+    }
+    cl->wrong_pins = 0;
+
+    if (req.action == ADMIN_SET_RULES)
+    {
+        if (req.pixel_budget == 0 || req.refill_ms > PROTO_MAX_REFILL_MS)
+        {
+            send_admin_result(g, slot, req.action, ADMIN_BAD_RULES);
+            return true;
+        }
+        apply_rules(g, req.pixel_budget, req.refill_ms, now_ms);
+    }
+    else if (req.action == ADMIN_CLEAR_CANVAS)
+    {
+        clear_canvas(g);
+    }
+    send_admin_result(g, slot, req.action, ADMIN_OK);
+    return true;
+}
+
 bool game_init(Game *g, uint16_t width, uint16_t height, uint32_t cooldown_ms,
                SendFn send, void *net_ctx)
 {
@@ -336,6 +407,16 @@ bool game_init(Game *g, uint16_t width, uint16_t height, uint32_t cooldown_ms,
 void game_set_pixel_budget(Game *g, uint8_t pixel_budget)
 {
     g->pixel_budget = pixel_budget > 0 ? pixel_budget : 1;
+}
+
+bool game_set_admin_pin(Game *g, const char *pin)
+{
+    if (!proto_pin_is_valid(pin))
+    {
+        return false;
+    }
+    snprintf(g->admin_pin, sizeof(g->admin_pin), "%s", pin);
+    return true;
 }
 
 void game_free(Game *g)
@@ -396,6 +477,8 @@ bool game_on_message(Game *g, int slot, uint8_t type,
         return handle_hello(g, slot, payload, payload_len, now_ms);
     case MSG_PLACE_PIXEL:
         return handle_place_pixel(g, slot, payload, payload_len, now_ms);
+    case MSG_ADMIN:
+        return handle_admin(g, slot, payload, payload_len, now_ms);
     default:
         return false;
     }

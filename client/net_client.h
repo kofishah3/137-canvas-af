@@ -33,7 +33,8 @@ typedef enum
     NET_EVENT_ERROR,
     NET_EVENT_PLAYER_JOINED,
     NET_EVENT_PLAYER_LEFT,
-    NET_EVENT_NAME_TAKEN
+    NET_EVENT_NAME_TAKEN,
+    NET_EVENT_ADMIN_RESULT
 } NetEventType;
 
 typedef struct
@@ -75,6 +76,7 @@ typedef struct
             uint32_t remaining_ms;
         } reject;
         ProtoPlayer player;
+        ProtoAdminReply admin;
     } data;
 } NetEvent;
 
@@ -120,6 +122,8 @@ bool net_client_set_name(NetClient *nc, const char *name);
 const char *net_client_player_name(const NetClient *nc, uint32_t client_id);
 
 bool net_client_send_pixel(NetClient *nc, uint16_t x, uint16_t y, uint8_t color);
+
+bool net_client_send_admin(NetClient *nc, const ProtoAdmin *request);
 
 void net_client_set_cursor(NetClient *nc, bool on_canvas, uint16_t x, uint16_t y);
 

@@ -1,4 +1,5 @@
 #include "raylib.h"
+#include "admin_panel.h"
 #include "net_client.h"
 
 #include <math.h>
@@ -55,6 +56,9 @@ typedef struct
     char server_ip[SERVER_IP_SIZE];
     bool server_ip_focused;
     bool show_grid;
+    AdminPanel admin;
+    uint8_t known_pixel_budget;
+    uint32_t known_refill_ms;
 } CanvasScreen;
 
 static void update_canvas_texture(NetClient *client, const NetClientView *view,
@@ -385,6 +389,33 @@ static void reset_canvas_screen(CanvasScreen *screen)
     memset(&screen->feed, 0, sizeof(screen->feed));
     screen->player_list_loaded = false;
     screen->server_ip_focused = false;
+    screen->known_pixel_budget = 0;
+    screen->known_refill_ms = 0;
+    admin_panel_forget(&screen->admin);
+}
+
+static Rectangle admin_area(void)
+{
+    return (Rectangle){(float)SIDEBAR_WIDTH, 0.0f, (float)(GetScreenWidth() - SIDEBAR_WIDTH),
+                       (float)GetScreenHeight()};
+}
+
+static void note_rule_changes(CanvasScreen *screen, const NetClientView *view)
+{
+    if (view->state != NET_STATE_CONNECTED || view->pixel_budget == 0)
+    {
+        return;
+    }
+    bool changed = view->pixel_budget != screen->known_pixel_budget ||
+                   view->refill_ms != screen->known_refill_ms;
+    if (changed && screen->known_pixel_budget != 0)
+    {
+        feed_add(&screen->feed, TextFormat("New rules: %u px, +1 every %s",
+                                           (unsigned)view->pixel_budget,
+                                           refill_text(view->refill_ms)));
+    }
+    screen->known_pixel_budget = view->pixel_budget;
+    screen->known_refill_ms = view->refill_ms;
 }
 
 static void trim_trailing_spaces(char *text)
@@ -525,6 +556,15 @@ static void handle_events(NetClient *client, CanvasScreen *screen, Screen *curre
                                                               ? event.data.player.name
                                                               : "Someone"));
             break;
+        case NET_EVENT_SNAPSHOT_RECEIVED:
+            if (screen->player_list_loaded)
+            {
+                feed_add(&screen->feed, "The canvas was cleared");
+            }
+            break;
+        case NET_EVENT_ADMIN_RESULT:
+            admin_panel_on_result(&screen->admin, &event.data.admin, view);
+            break;
         case NET_EVENT_PIXEL_UPDATE:
         {
             uint32_t placer = event.data.pixel.placed_by_client_id;
@@ -543,6 +583,27 @@ static void update_canvas_screen(NetClient *client, CanvasScreen *screen, Screen
 {
     const NetClientView *view = net_client_get_view(client);
     update_canvas_texture(client, view, &screen->image, &screen->texture);
+    note_rule_changes(screen, view);
+    if (view->state != NET_STATE_CONNECTED)
+    {
+        screen->player_list_loaded = false;
+        admin_panel_close(&screen->admin);
+    }
+
+    if (screen->notice_remaining > 0.0f)
+    {
+        screen->notice_remaining -= GetFrameTime();
+    }
+    if (view->state == NET_STATE_CONNECTED && admin_panel_shortcut_pressed())
+    {
+        admin_panel_open(&screen->admin, view);
+    }
+    if (admin_panel_is_open(&screen->admin))
+    {
+        net_client_set_cursor(client, false, 0, 0);
+        admin_panel_update(&screen->admin, client, admin_area());
+        return;
+    }
 
     uint8_t palette_size = view->palette_size;
     if (palette_size == 0 || palette_size > PROTO_PALETTE_MAX)
@@ -645,11 +706,6 @@ static void update_canvas_screen(NetClient *client, CanvasScreen *screen, Screen
         view->state != NET_STATE_CONNECTED && !net_client_discover(client, 0))
     {
         show_notice(screen, view->last_error);
-    }
-
-    if (screen->notice_remaining > 0.0f)
-    {
-        screen->notice_remaining -= GetFrameTime();
     }
 }
 
@@ -826,6 +882,8 @@ static void draw_canvas_screen(const NetClient *client, const CanvasScreen *scre
     {
         DrawText(screen->notice, SIDEBAR_WIDTH + 24, GetScreenHeight() - 48, 16, ORANGE);
     }
+
+    admin_panel_draw(&screen->admin, admin_area());
 }
 
 static void draw_name_screen(const NameEntry *entry)

@@ -93,6 +93,37 @@ static void conn_drop(NetConn *c, const char *reason)
     }
 }
 
+static void log_admin(NetServer *ns, int slot, const ProtoAdminReply *reply)
+{
+    const ClientState *cl = &ns->game.clients[slot];
+    if (reply->result == ADMIN_WRONG_PIN)
+    {
+        log_msg("%s entered a wrong admin PIN (%u of %u tries)", cl->name,
+                (unsigned)cl->wrong_pins, (unsigned)GAME_MAX_WRONG_PINS);
+    }
+    else if (reply->result == ADMIN_DISABLED)
+    {
+        log_msg("%s tried the admin settings, but they are off (start with -a PIN)", cl->name);
+    }
+    else if (reply->result != ADMIN_OK)
+    {
+        log_msg("%s sent admin settings that are out of range", cl->name);
+    }
+    else if (reply->action == ADMIN_CHECK_PIN)
+    {
+        log_msg("%s opened the admin settings", cl->name);
+    }
+    else if (reply->action == ADMIN_SET_RULES)
+    {
+        log_msg("%s changed the rules: %u pixel(s), one back every %u ms", cl->name,
+                (unsigned)ns->game.pixel_budget, (unsigned)ns->game.cooldown_ms);
+    }
+    else if (reply->action == ADMIN_CLEAR_CANVAS)
+    {
+        log_msg("%s cleared the canvas", cl->name);
+    }
+}
+
 static void log_reply(NetServer *ns, int slot, const uint8_t *data, size_t len)
 {
     const uint8_t *payload = data + PROTO_HEADER_SIZE;
@@ -100,6 +131,7 @@ static void log_reply(NetServer *ns, int slot, const uint8_t *data, size_t len)
     ProtoWelcome w;
     ProtoPixelUpdate u;
     ProtoPlaceReject r;
+    ProtoAdminReply a;
 
     if (data[0] == MSG_WELCOME && proto_decode_welcome(payload, payload_len, &w))
     {
@@ -119,6 +151,10 @@ static void log_reply(NetServer *ns, int slot, const uint8_t *data, size_t len)
     else if (data[0] == MSG_NAME_TAKEN)
     {
         log_msg("%s tried a name that is already playing", ns->conns[slot].addr);
+    }
+    else if (data[0] == MSG_ADMIN_RESULT && proto_decode_admin_result(payload, payload_len, &a))
+    {
+        log_admin(ns, slot, &a);
     }
 }
 
@@ -623,4 +659,9 @@ CanvasLoadResult net_server_load_canvas(NetServer *ns, const char *path)
 bool net_server_save_canvas(NetServer *ns, const char *path)
 {
     return game_save_canvas(&ns->game, path);
+}
+
+bool net_server_set_admin_pin(NetServer *ns, const char *pin)
+{
+    return game_set_admin_pin(&ns->game, pin);
 }

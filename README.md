@@ -65,4 +65,6 @@ Each player can place up to a few pixels at once, and gets one back every few se
 
 The canvas is saved to `canvas.bin` every few seconds and when you stop the server, and loaded again the next time it starts. To use another file, run `./bin/server -f my_canvas.bin`. To start with a blank canvas, delete the file.
 
+Admin settings: start the server with a PIN, e.g. `./bin/server -a 2468`, then press **Ctrl+Shift+A** in any client and type the PIN. From there you can change the pixel budget and refill time for everyone, or clear the canvas. Without `-a` the settings stay off.
+
 The first time it runs, Windows Firewall asks whether to allow the server: allow it on **private networks**, or other laptops won't find it. Stop the server with Ctrl+C.

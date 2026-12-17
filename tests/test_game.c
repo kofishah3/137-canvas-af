@@ -893,6 +893,179 @@ static void test_budget_follows_the_name(void)
     game_free(&g);
 }
 
+static bool send_admin(Game *g, int slot, const char *pin, uint8_t action, uint8_t pixel_budget,
+                       uint32_t refill_ms)
+{
+    uint8_t buf[PROTO_HEADER_SIZE + PROTO_ADMIN_MAX_PAYLOAD_SIZE];
+    ProtoAdmin req = {.action = action, .pixel_budget = pixel_budget, .refill_ms = refill_ms};
+    snprintf(req.pin, sizeof(req.pin), "%s", pin);
+    size_t n = proto_encode_admin(buf, sizeof(buf), &req);
+    CHECK(n > 0);
+    return game_on_message(g, slot, MSG_ADMIN, buf + PROTO_HEADER_SIZE, n - PROTO_HEADER_SIZE, 0);
+}
+
+static uint8_t last_admin_result(const Outbox *out)
+{
+    ProtoAdminReply reply = {0, 0xFF};
+    for (int i = out->count - 1; i >= 0; i--)
+    {
+        if (out->msgs[i].type == MSG_ADMIN_RESULT)
+        {
+            CHECK(proto_decode_admin_result(out->msgs[i].payload, out->msgs[i].payload_len,
+                                            &reply));
+            break;
+        }
+    }
+    return reply.result;
+}
+
+static void test_admin_messages(void)
+{
+    CHECK(proto_pin_is_valid("1234"));
+    CHECK(proto_pin_is_valid("12345678"));
+    CHECK(!proto_pin_is_valid("123"));
+    CHECK(!proto_pin_is_valid("123456789"));
+    CHECK(!proto_pin_is_valid("12a4"));
+    CHECK(!proto_pin_is_valid(NULL));
+
+    uint8_t buf[64];
+    ProtoAdmin sent = {.pin = "2468", .action = ADMIN_SET_RULES, .pixel_budget = 9,
+                       .refill_ms = 4500};
+    ProtoAdmin got;
+    size_t len = proto_encode_admin(buf, sizeof(buf), &sent);
+    CHECK(len == PROTO_HEADER_SIZE + 7 + 4);
+    CHECK(buf[0] == MSG_ADMIN);
+    CHECK(proto_decode_admin(buf + PROTO_HEADER_SIZE, len - PROTO_HEADER_SIZE, &got));
+    CHECK(strcmp(got.pin, "2468") == 0 && got.action == ADMIN_SET_RULES);
+    CHECK(got.pixel_budget == 9 && got.refill_ms == 4500);
+    CHECK(!proto_decode_admin(buf + PROTO_HEADER_SIZE, len - PROTO_HEADER_SIZE - 1, &got));
+    buf[PROTO_HEADER_SIZE] = 3;
+    CHECK(!proto_decode_admin(buf + PROTO_HEADER_SIZE, len - PROTO_HEADER_SIZE, &got));
+
+    snprintf(sent.pin, sizeof(sent.pin), "12");
+    CHECK(proto_encode_admin(buf, sizeof(buf), &sent) == 0);
+
+    ProtoAdminReply reply = {ADMIN_CLEAR_CANVAS, ADMIN_WRONG_PIN};
+    ProtoAdminReply got_reply;
+    len = proto_encode_admin_result(buf, sizeof(buf), &reply);
+    CHECK(len == PROTO_HEADER_SIZE + PROTO_ADMIN_RESULT_PAYLOAD_SIZE);
+    CHECK(proto_decode_admin_result(buf + PROTO_HEADER_SIZE, len - PROTO_HEADER_SIZE, &got_reply));
+    CHECK(got_reply.action == ADMIN_CLEAR_CANVAS && got_reply.result == ADMIN_WRONG_PIN);
+}
+
+static void test_admin_is_off_without_a_pin(void)
+{
+    Game g;
+    Outbox out = {0};
+    CHECK(game_init(&g, 16, 8, 1000, capture_send, &out));
+    CHECK(!game_set_admin_pin(&g, "12"));
+    CHECK(g.admin_pin[0] == '\0');
+
+    game_on_connect(&g, 0, TEST_IP);
+    CHECK(!send_admin(&g, 0, "1234", ADMIN_CHECK_PIN, 0, 0));
+
+    join(&g, 0, TEST_IP);
+    out.count = 0;
+    CHECK(send_admin(&g, 0, "1234", ADMIN_SET_RULES, 9, 100));
+    CHECK(last_admin_result(&out) == ADMIN_DISABLED);
+    CHECK(g.pixel_budget == 1 && g.cooldown_ms == 1000);
+    game_free(&g);
+}
+
+static void test_admin_pin_tries_are_limited(void)
+{
+    Game g;
+    Outbox out = {0};
+    CHECK(game_init(&g, 16, 8, 1000, capture_send, &out));
+    CHECK(game_set_admin_pin(&g, "1234"));
+    join(&g, 0, TEST_IP);
+
+    CHECK(send_admin(&g, 0, "0000", ADMIN_CHECK_PIN, 0, 0));
+    CHECK(last_admin_result(&out) == ADMIN_WRONG_PIN);
+    CHECK(send_admin(&g, 0, "1234", ADMIN_CHECK_PIN, 0, 0));
+    CHECK(last_admin_result(&out) == ADMIN_OK);
+
+    for (unsigned i = 1; i < GAME_MAX_WRONG_PINS; i++)
+    {
+        CHECK(send_admin(&g, 0, "9999", ADMIN_CHECK_PIN, 0, 0));
+    }
+    out.count = 0;
+    CHECK(!send_admin(&g, 0, "9999", ADMIN_CHECK_PIN, 0, 0));
+    CHECK(last_admin_result(&out) == ADMIN_WRONG_PIN);
+    game_free(&g);
+}
+
+static void test_admin_changes_the_rules_for_everyone(void)
+{
+    Game g;
+    Outbox out = {0};
+    CHECK(game_init(&g, 16, 8, 5000, capture_send, &out));
+    CHECK(game_set_admin_pin(&g, "1234"));
+    join_as(&g, 0, TEST_IP, "Ana");
+    join_as(&g, 1, OTHER_IP, "Bea");
+    join_as(&g, 2, OTHER_IP, "Cy");
+    CHECK(send_place(&g, 1, 0, 0, 1, 0));
+    CHECK(send_place(&g, 2, 1, 0, 1, 0));
+    game_on_disconnect(&g, 2);
+    CHECK(game_pixels_left(&g, 1, 0) == 0);
+
+    out.count = 0;
+    CHECK(send_admin(&g, 0, "1234", ADMIN_SET_RULES, 3, 2000));
+    CHECK(last_admin_result(&out) == ADMIN_OK);
+    CHECK(g.pixel_budget == 3 && g.cooldown_ms == 2000);
+    CHECK(count_sent(&out, 0, MSG_BUDGET) == 1);
+    CHECK(count_sent(&out, 1, MSG_BUDGET) == 1);
+    ProtoBudget budget = last_budget(&out);
+    CHECK(budget.pixels_left == 3 && budget.pixel_budget == 3 && budget.refill_ms == 2000);
+
+    CHECK(send_place(&g, 1, 0, 1, 1, 0));
+    CHECK(send_place(&g, 1, 1, 1, 1, 0));
+    CHECK(send_place(&g, 1, 2, 1, 1, 0));
+    out.count = 0;
+    CHECK(send_place(&g, 1, 3, 1, 1, 0));
+    CHECK(last_reject_reason(&out) == REJECT_COOLDOWN);
+
+    join_as(&g, 2, OTHER_IP, "Cy");
+    CHECK(game_pixels_left(&g, 2, 0) == 3);
+
+    out.count = 0;
+    CHECK(send_admin(&g, 0, "1234", ADMIN_SET_RULES, 0, 2000));
+    CHECK(last_admin_result(&out) == ADMIN_BAD_RULES);
+    CHECK(send_admin(&g, 0, "1234", ADMIN_SET_RULES, 4, PROTO_MAX_REFILL_MS + 1));
+    CHECK(last_admin_result(&out) == ADMIN_BAD_RULES);
+    CHECK(g.pixel_budget == 3 && g.cooldown_ms == 2000);
+    CHECK(count_sent(&out, 1, MSG_BUDGET) == 0);
+    game_free(&g);
+}
+
+static void test_admin_clears_the_canvas(void)
+{
+    Game g;
+    Outbox out = {0};
+    CHECK(game_init(&g, 16, 8, 0, capture_send, &out));
+    CHECK(game_set_admin_pin(&g, "1234"));
+    join_as(&g, 0, TEST_IP, "Ana");
+    join_as(&g, 1, OTHER_IP, "Bea");
+    CHECK(send_place(&g, 1, 3, 3, 7, 0));
+    g.unsaved_changes = false;
+
+    out.count = 0;
+    CHECK(send_admin(&g, 0, "1234", ADMIN_CLEAR_CANVAS, 0, 0));
+    CHECK(last_admin_result(&out) == ADMIN_OK);
+    CHECK(canvas_get(&g.canvas, 3, 3) == 0);
+    CHECK(g.unsaved_changes);
+    CHECK(count_sent(&out, 0, MSG_CANVAS_SNAPSHOT) == 1);
+    CHECK(count_sent(&out, 1, MSG_CANVAS_SNAPSHOT) == 1);
+
+    canvas_set(&g.canvas, 5, 5, 2);
+    out.count = 0;
+    CHECK(send_admin(&g, 1, "4321", ADMIN_CLEAR_CANVAS, 0, 0));
+    CHECK(last_admin_result(&out) == ADMIN_WRONG_PIN);
+    CHECK(canvas_get(&g.canvas, 5, 5) == 2);
+    CHECK(count_sent(&out, 0, MSG_CANVAS_SNAPSHOT) == 0);
+    game_free(&g);
+}
+
 int main(void)
 {
     test_canvas();
@@ -922,6 +1095,11 @@ int main(void)
     test_taken_name_can_retry();
     test_everyone_learns_names();
     test_budget_follows_the_name();
+    test_admin_messages();
+    test_admin_is_off_without_a_pin();
+    test_admin_pin_tries_are_limited();
+    test_admin_changes_the_rules_for_everyone();
+    test_admin_clears_the_canvas();
 
     if (failures == 0)
     {
