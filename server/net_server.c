@@ -18,8 +18,10 @@
 #define NET_RX_CAP 4096u
 #define NET_MAX_CLIENT_PAYLOAD 64u
 #define NET_TX_MAX_CAP (4u * 1024u * 1024u)
-#define NET_DISCOVERY_MAX_PER_POLL 32
+#define NET_UDP_MAX_PER_POLL 128
 #define NET_LISTEN_BACKLOG 16
+#define CURSOR_SEND_INTERVAL_MS 50u
+#define CURSOR_RESEND_INTERVAL_MS 1000u
 
 typedef struct
 {
@@ -31,6 +33,8 @@ typedef struct
     size_t tx_len;
     size_t tx_cap;
     const char *drop_reason;
+    struct sockaddr_in cursor_addr;
+    bool has_cursor_addr;
 } NetConn;
 
 struct NetServer
@@ -41,6 +45,8 @@ struct NetServer
     NetConn conns[MAX_CLIENTS];
     Game game;
     int current_slot;
+    uint32_t sent_cursor_version;
+    uint64_t last_cursor_send_ms;
 };
 
 static void log_msg(const char *fmt, ...)
@@ -267,6 +273,7 @@ static void conn_close(NetServer *ns, int slot)
     c->tx_cap = 0;
     c->rx_len = 0;
     c->drop_reason = NULL;
+    c->has_cursor_addr = false;
 
     if (id != 0)
     {
@@ -324,9 +331,40 @@ static void accept_clients(NetServer *ns)
     }
 }
 
-static void answer_discovery(NetServer *ns)
+static void answer_discovery(NetServer *ns, const ProtoDiscoverReq *req,
+                             const struct sockaddr_in *from)
 {
-    for (int i = 0; i < NET_DISCOVERY_MAX_PER_POLL; i++)
+    if (req->proto_version != PROTO_VERSION)
+    {
+        return;
+    }
+
+    ProtoDiscoverReply reply = {PROTO_VERSION, ns->tcp_port};
+    uint8_t out[PROTO_DISCOVER_REPLY_SIZE];
+    size_t len = proto_encode_discover_reply(out, sizeof(out), &reply);
+    net_sendto(ns->disc_sock, out, len, (const struct sockaddr *)from,
+               (net_socklen_t)sizeof(*from));
+
+    char who[48];
+    format_addr(from, who, sizeof(who));
+    log_msg("discovery request from %s", who);
+}
+
+static void receive_cursor(NetServer *ns, const ProtoCursor *cursor,
+                           const struct sockaddr_in *from)
+{
+    int slot = game_on_cursor(&ns->game, cursor, from->sin_addr.s_addr, clock_now_ms());
+    if (slot < 0)
+    {
+        return;
+    }
+    ns->conns[slot].cursor_addr = *from;
+    ns->conns[slot].has_cursor_addr = true;
+}
+
+static void read_udp_packets(NetServer *ns)
+{
+    for (int i = 0; i < NET_UDP_MAX_PER_POLL; i++)
     {
         uint8_t pkt[64];
         struct sockaddr_in from;
@@ -342,20 +380,48 @@ static void answer_discovery(NetServer *ns)
         }
 
         ProtoDiscoverReq req;
-        if (!proto_decode_discover_req(pkt, (size_t)n, &req) || req.proto_version != PROTO_VERSION)
+        ProtoCursor cursor;
+        if (proto_decode_discover_req(pkt, (size_t)n, &req))
         {
-            continue;
+            answer_discovery(ns, &req, &from);
         }
-
-        ProtoDiscoverReply reply = {PROTO_VERSION, ns->tcp_port};
-        uint8_t out[PROTO_DISCOVER_REPLY_SIZE];
-        size_t len = proto_encode_discover_reply(out, sizeof(out), &reply);
-        net_sendto(ns->disc_sock, out, len, (const struct sockaddr *)&from, from_len);
-
-        char who[48];
-        format_addr(&from, who, sizeof(who));
-        log_msg("discovery request from %s", who);
+        else if (proto_decode_cursor_update(pkt, (size_t)n, &cursor))
+        {
+            receive_cursor(ns, &cursor, &from);
+        }
     }
+}
+
+static void send_cursors(NetServer *ns)
+{
+    uint64_t now_ms = clock_now_ms();
+    if (ns->disc_sock == NET_INVALID_SOCKET ||
+        now_ms < ns->last_cursor_send_ms + CURSOR_SEND_INTERVAL_MS)
+    {
+        return;
+    }
+
+    game_hide_idle_cursors(&ns->game, now_ms);
+    bool changed = ns->game.cursor_version != ns->sent_cursor_version;
+    bool resend_due = now_ms >= ns->last_cursor_send_ms + CURSOR_RESEND_INTERVAL_MS;
+    if (!changed && !resend_due)
+    {
+        return;
+    }
+
+    uint8_t packet[PROTO_CURSOR_BATCH_MAX_SIZE];
+    size_t len = game_encode_cursors(&ns->game, packet, sizeof(packet));
+    for (int i = 0; i < MAX_CLIENTS; i++)
+    {
+        NetConn *c = &ns->conns[i];
+        if (c->sock != NET_INVALID_SOCKET && c->has_cursor_addr)
+        {
+            net_sendto(ns->disc_sock, packet, len, (const struct sockaddr *)&c->cursor_addr,
+                       (net_socklen_t)sizeof(c->cursor_addr));
+        }
+    }
+    ns->sent_cursor_version = ns->game.cursor_version;
+    ns->last_cursor_send_ms = now_ms;
 }
 
 static net_socket_t open_socket(int type, uint16_t port)
@@ -483,6 +549,10 @@ bool net_server_poll(NetServer *ns, uint32_t timeout_ms)
         }
     }
 
+    if (timeout_ms > CURSOR_SEND_INTERVAL_MS)
+    {
+        timeout_ms = CURSOR_SEND_INTERVAL_MS;
+    }
     struct timeval tv;
     tv.tv_sec = (long)(timeout_ms / 1000u);
     tv.tv_usec = (long)((timeout_ms % 1000u) * 1000u);
@@ -514,9 +584,10 @@ bool net_server_poll(NetServer *ns, uint32_t timeout_ms)
         }
         if (ns->disc_sock != NET_INVALID_SOCKET && FD_ISSET(ns->disc_sock, &rfds))
         {
-            answer_discovery(ns);
+            read_udp_packets(ns);
         }
     }
+    send_cursors(ns);
 
     for (int i = 0; i < MAX_CLIENTS; i++)
     {

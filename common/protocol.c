@@ -395,3 +395,96 @@ bool proto_decode_discover_reply(const uint8_t *src, size_t src_len, ProtoDiscov
     out->tcp_port = port;
     return true;
 }
+
+static void write_udp_header(uint8_t *dst, uint8_t type)
+{
+    dst[0] = (uint8_t)PROTO_DISCOVERY_MAGIC_0;
+    dst[1] = (uint8_t)PROTO_DISCOVERY_MAGIC_1;
+    dst[2] = (uint8_t)PROTO_DISCOVERY_MAGIC_2;
+    dst[3] = (uint8_t)PROTO_DISCOVERY_MAGIC_3;
+    dst[4] = type;
+}
+
+static void write_cursor(uint8_t *dst, const ProtoCursor *cursor)
+{
+    proto_write_u32(dst, cursor->client_id);
+    proto_write_u16(dst + 4, cursor->x);
+    proto_write_u16(dst + 6, cursor->y);
+}
+
+static void read_cursor(const uint8_t *src, ProtoCursor *cursor)
+{
+    cursor->client_id = proto_read_u32(src);
+    cursor->x = proto_read_u16(src + 4);
+    cursor->y = proto_read_u16(src + 6);
+}
+
+size_t proto_encode_cursor_update(uint8_t *dst, size_t dst_cap, const ProtoCursor *msg)
+{
+    if (dst == NULL || msg == NULL || dst_cap < PROTO_CURSOR_UPDATE_SIZE)
+    {
+        return 0;
+    }
+    write_udp_header(dst, (uint8_t)CURSOR_UPDATE);
+    write_cursor(dst + 5, msg);
+    return PROTO_CURSOR_UPDATE_SIZE;
+}
+
+bool proto_decode_cursor_update(const uint8_t *src, size_t src_len, ProtoCursor *out)
+{
+    if (src == NULL || out == NULL || src_len != PROTO_CURSOR_UPDATE_SIZE)
+    {
+        return false;
+    }
+    if (!has_discovery_magic(src) || src[4] != (uint8_t)CURSOR_UPDATE)
+    {
+        return false;
+    }
+    read_cursor(src + 5, out);
+    return true;
+}
+
+size_t proto_encode_cursor_batch(uint8_t *dst, size_t dst_cap,
+                                 const ProtoCursor *cursors, size_t count)
+{
+    size_t size = PROTO_CURSOR_BATCH_HEADER_SIZE + count * PROTO_CURSOR_ENTRY_SIZE;
+    if (dst == NULL || (cursors == NULL && count > 0) || count > PROTO_CURSOR_BATCH_MAX ||
+        dst_cap < size)
+    {
+        return 0;
+    }
+    write_udp_header(dst, (uint8_t)CURSOR_BATCH);
+    dst[5] = (uint8_t)count;
+    for (size_t i = 0; i < count; i++)
+    {
+        write_cursor(dst + PROTO_CURSOR_BATCH_HEADER_SIZE + i * PROTO_CURSOR_ENTRY_SIZE,
+                     &cursors[i]);
+    }
+    return size;
+}
+
+bool proto_decode_cursor_batch(const uint8_t *src, size_t src_len,
+                               ProtoCursor *out, size_t out_cap, size_t *out_count)
+{
+    if (src == NULL || out == NULL || out_count == NULL ||
+        src_len < PROTO_CURSOR_BATCH_HEADER_SIZE)
+    {
+        return false;
+    }
+    if (!has_discovery_magic(src) || src[4] != (uint8_t)CURSOR_BATCH)
+    {
+        return false;
+    }
+    size_t count = src[5];
+    if (count > out_cap ||
+        src_len != PROTO_CURSOR_BATCH_HEADER_SIZE + count * PROTO_CURSOR_ENTRY_SIZE)
+    {
+        return false;
+    }
+    for (size_t i = 0; i < count; i++)
+    {
+        read_cursor(src + PROTO_CURSOR_BATCH_HEADER_SIZE + i * PROTO_CURSOR_ENTRY_SIZE, &out[i]);
+    }
+    *out_count = count;
+    return true;
+}

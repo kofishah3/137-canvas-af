@@ -134,7 +134,37 @@ Allows clients to locate the server on the LAN without typing an IP address.
 
 ---
 
-## 4. GUI Integration Guide (Raylib Reference)
+## 4. UDP Live Cursor Protocol
+
+Every player sees everyone's mouse position on the canvas. Positions are in **canvas pixels**, so zoom and pan don't matter.
+
+- **Port:** send to the server's UDP port `7779`, at the **same IP the TCP connection uses** (`view->server_ip`). The server ignores updates from a different IP than the client's TCP connection.
+- **Client to server:** send `CURSOR_UPDATE` right after `WELCOME`, then whenever the mouse moves over the canvas (at most every 50 ms), and at least once a second even if it didn't move. Off the canvas, send `x = y = 0xFFFF` (`PROTO_CURSOR_HIDDEN`). A cursor not updated for 3 s disappears.
+- **Server to client:** `CURSOR_BATCH` lists every visible cursor, including your own (skip your `client_id`). It arrives on the same UDP socket the client sends from: up to every 50 ms while cursors move, and every 1 s anyway. Each batch is the full list, so a cursor missing from it is gone.
+- **Helpers:** `proto_encode_cursor_update()` and `proto_decode_cursor_batch()` in `common/protocol.h`.
+
+### `CURSOR_UPDATE` (`Client -> Server`) — 13 bytes
+
+| Offset | Size | Field       | Type            | Description                                  |
+| :----: | :--: | :---------- | :-------------- | :------------------------------------------- |
+|  `0`   |  4   | `magic`     | `char[4]`       | ASCII `"CNVS"`                               |
+|  `4`   |  1   | `type`      | `uint8_t`       | `CURSOR_UPDATE` (`0x03`)                     |
+|  `5`   |  4   | `client_id` | `uint32_t` (BE) | ID from `WELCOME`                            |
+|  `9`   |  2   | `x`         | `uint16_t` (BE) | Canvas column, or `0xFFFF` to hide           |
+|  `11`  |  2   | `y`         | `uint16_t` (BE) | Canvas row, or `0xFFFF` to hide              |
+
+### `CURSOR_BATCH` (`Server -> Client`) — 6 + 8 × count bytes
+
+| Offset | Size | Field     | Type      | Description                                        |
+| :----: | :--: | :-------- | :-------- | :------------------------------------------------- |
+|  `0`   |  4   | `magic`   | `char[4]` | ASCII `"CNVS"`                                     |
+|  `4`   |  1   | `type`    | `uint8_t` | `CURSOR_BATCH` (`0x04`)                            |
+|  `5`   |  1   | `count`   | `uint8_t` | Number of cursors (`0`–`64`)                       |
+|  `6`   |  8×n | `cursors` | entries   | Each: `client_id` (u32 BE), `x` (u16 BE), `y` (u16 BE) |
+
+---
+
+## 5. GUI Integration Guide (Raylib Reference)
 
 `client/net_client.h` is **non-blocking** and safe to `#include` alongside `"raylib.h"` (it never pulls in `<winsock2.h>` / `<windows.h>`).
 

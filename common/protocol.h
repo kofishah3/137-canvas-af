@@ -160,4 +160,32 @@ bool proto_decode_discover_req(const uint8_t *src, size_t src_len, ProtoDiscover
 size_t proto_encode_discover_reply(uint8_t *dst, size_t dst_cap, const ProtoDiscoverReply *msg);
 bool proto_decode_discover_reply(const uint8_t *src, size_t src_len, ProtoDiscoverReply *out);
 
+#define PROTO_CURSOR_UPDATE_SIZE 13u
+#define PROTO_CURSOR_BATCH_HEADER_SIZE 6u
+#define PROTO_CURSOR_ENTRY_SIZE 8u
+#define PROTO_CURSOR_BATCH_MAX 64u
+#define PROTO_CURSOR_BATCH_MAX_SIZE \
+    (PROTO_CURSOR_BATCH_HEADER_SIZE + PROTO_CURSOR_BATCH_MAX * PROTO_CURSOR_ENTRY_SIZE)
+#define PROTO_CURSOR_HIDDEN 0xFFFFu
+
+typedef enum
+{
+    CURSOR_UPDATE = 0x03,
+    CURSOR_BATCH = 0x04
+} ProtoCursorType;
+
+typedef struct
+{
+    uint32_t client_id;
+    uint16_t x;
+    uint16_t y;
+} ProtoCursor;
+
+size_t proto_encode_cursor_update(uint8_t *dst, size_t dst_cap, const ProtoCursor *msg);
+bool proto_decode_cursor_update(const uint8_t *src, size_t src_len, ProtoCursor *out);
+size_t proto_encode_cursor_batch(uint8_t *dst, size_t dst_cap,
+                                 const ProtoCursor *cursors, size_t count);
+bool proto_decode_cursor_batch(const uint8_t *src, size_t src_len,
+                               ProtoCursor *out, size_t out_cap, size_t *out_count);
+
 #endif
