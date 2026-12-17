@@ -327,6 +327,7 @@ int main(void)
 
             if (!selected_palette && view != NULL &&
                 view->state == NET_STATE_CONNECTED &&
+                mouse.x >= SIDEBAR_WIDTH &&
                 destination.width > 0.0f && destination.height > 0.0f &&
                 CheckCollisionPointRec(mouse, destination))
             {
@@ -343,6 +344,7 @@ int main(void)
         }
 
         if (view != NULL && view->state == NET_STATE_CONNECTED &&
+            mouse.x >= SIDEBAR_WIDTH &&
             CheckCollisionPointRec(mouse, destination))
         {
             float wheel = GetMouseWheelMove();
@@ -474,6 +476,7 @@ int main(void)
         if (canvas_texture.id != 0 && view != NULL &&
             view->canvas_width > 0 && view->canvas_height > 0 &&
             view->state == NET_STATE_CONNECTED &&
+            mouse.x >= SIDEBAR_WIDTH &&
             CheckCollisionPointRec(mouse, destination))
         {
             uint16_t x = (uint16_t)(((mouse.x - destination.x) /
