@@ -35,21 +35,29 @@ This document describes the **TCP wire protocol**, **UDP autodiscovery protocol*
 
 ### Expected Connection Flow
 
-1. Client opens TCP connection and immediately sends **`MSG_HELLO`**.
-2. Server replies with **`MSG_WELCOME`** (assigning `client_id`, canvas size, cooldown, palette size).
-3. Server sends **`MSG_CANVAS_SNAPSHOT`** (full current canvas state). Once received, the client transitions to `NET_STATE_CONNECTED`.
+1. Client opens TCP connection and immediately sends **`MSG_HELLO`**, with the player's name.
+2. If that name is already playing, the server replies **`MSG_NAME_TAKEN`** and the client can send `MSG_HELLO` again with another name. Otherwise:
+3. Server replies with **`MSG_WELCOME`** (assigning `client_id`, canvas size, cooldown, palette size).
+4. Server sends **`MSG_CANVAS_SNAPSHOT`** (full current canvas state), then **`MSG_BUDGET`**, then one **`MSG_PLAYER_JOINED`** for everyone already playing, then one for the new player (sent to everyone). Once the snapshot arrives, the client transitions to `NET_STATE_CONNECTED`.
 4. While connected:
    - Client sends **`MSG_PLACE_PIXEL`** whenever the user places a pixel.
    - If accepted, server sends **`MSG_PLACE_ACK`** (to the placing client with their new cooldown) and broadcasts **`MSG_PIXEL_UPDATE`** (to all connected clients).
    - If rejected (cooldown active, out of bounds, invalid color), server sends **`MSG_PLACE_REJECT`** to the placing client.
+   - When a player leaves, server sends **`MSG_PLAYER_LEFT`** to everyone else.
+
+A player's pixel budget is remembered under their name (capitals don't matter), so logging in again with the same name gets the same budget back. A client that sends no name is called `Player <id>` and its budget is remembered by IP address instead.
 
 ### Messages Sent by the Client (`Client -> Server`)
 
-#### `MSG_HELLO` (`0x01`) — 1-byte payload
+#### `MSG_HELLO` (`0x01`) — 1-byte payload, or 2 + name length with a name
 
-| Offset | Size | Field           | Type      | Description                            |
-| :----: | :--: | :-------------- | :-------- | :------------------------------------- |
-|  `0`   |  1   | `proto_version` | `uint8_t` | Protocol version (`PROTO_VERSION = 1`) |
+| Offset | Size | Field           | Type      | Description                                        |
+| :----: | :--: | :-------------- | :-------- | :------------------------------------------------- |
+|  `0`   |  1   | `proto_version` | `uint8_t` | Protocol version (`PROTO_VERSION = 1`)             |
+|  `1`   |  1   | `name_len`      | `uint8_t` | Optional: name length, `1`–`16`                    |
+|  `2`   |  n   | `name`          | `char[n]` | Printable ASCII, no leading/trailing spaces, no `\0` |
+
+`proto_name_is_valid()` checks a name before sending.
 
 #### `MSG_PLACE_PIXEL` (`0x02`) — 5-byte payload
 
@@ -68,7 +76,7 @@ This document describes the **TCP wire protocol**, **UDP autodiscovery protocol*
 |  `0`   |  4   | `client_id`     | `uint32_t` (BE) | Unique ID assigned by server               |
 |  `4`   |  2   | `canvas_width`  | `uint16_t` (BE) | Canvas width in pixels (`> 0`)             |
 |  `6`   |  2   | `canvas_height` | `uint16_t` (BE) | Canvas height in pixels (`> 0`)            |
-|  `8`   |  4   | `cooldown_ms`   | `uint32_t` (BE) | Server cooldown duration in milliseconds   |
+|  `8`   |  4   | `cooldown_ms`   | `uint32_t` (BE) | Time for one pixel to come back, in ms     |
 |  `12`  |  1   | `palette_size`  | `uint8_t`       | Number of valid palette colors (`1 .. 16`) |
 
 #### `MSG_CANVAS_SNAPSHOT` (`0x82`) — `4 + width * height` bytes
@@ -92,7 +100,7 @@ This document describes the **TCP wire protocol**, **UDP autodiscovery protocol*
 
 | Offset | Size | Field         | Type            | Description                                    |
 | :----: | :--: | :------------ | :-------------- | :--------------------------------------------- |
-|  `0`   |  4   | `cooldown_ms` | `uint32_t` (BE) | Active cooldown duration in ms for this client |
+|  `0`   |  4   | `cooldown_ms` | `uint32_t` (BE) | ms until this client can place again (`0` if pixels are left) |
 
 #### `MSG_PLACE_REJECT` (`0x85`) — 5-byte payload
 
@@ -100,6 +108,35 @@ This document describes the **TCP wire protocol**, **UDP autodiscovery protocol*
 | :----: | :--: | :------------- | :-------------- | :----------------------------------------------------------------------------- |
 |  `0`   |  1   | `reason`       | `uint8_t`       | `1` = cooldown, `2` = out of bounds, `3` = invalid color, `4` = protocol error |
 |  `1`   |  4   | `remaining_ms` | `uint32_t` (BE) | Milliseconds left on cooldown (if `reason == 1`, else `0`)                     |
+
+#### `MSG_PLAYER_JOINED` (`0x87`) — 5 + name length payload
+
+| Offset | Size | Field       | Type            | Description          |
+| :----: | :--: | :---------- | :-------------- | :------------------- |
+|  `0`   |  4   | `client_id` | `uint32_t` (BE) | The player's ID      |
+|  `4`   |  1   | `name_len`  | `uint8_t`       | Name length, `1`–`16` |
+|  `5`   |  n   | `name`      | `char[n]`       | The player's name    |
+
+#### `MSG_PLAYER_LEFT` (`0x88`) — 4-byte payload
+
+| Offset | Size | Field       | Type            | Description          |
+| :----: | :--: | :---------- | :-------------- | :------------------- |
+|  `0`   |  4   | `client_id` | `uint32_t` (BE) | The player who left  |
+
+#### `MSG_NAME_TAKEN` (`0x89`) — no payload
+
+Someone with that name (capitals ignored) is already playing. The connection stays open; send `MSG_HELLO` again with another name, or disconnect.
+
+#### `MSG_BUDGET` (`0x86`) — 10-byte payload
+
+Each player has a **pixel budget**: up to `pixel_budget` pixels at once, and one pixel comes back every `refill_ms`. Sent after `MSG_CANVAS_SNAPSHOT` on join, and after every `MSG_PLACE_ACK` and cooldown `MSG_PLACE_REJECT`. Show it as e.g. "7/10 pixels, next in 3 s". With a budget of `1` it works like a plain cooldown. Clients that don't know this message can ignore it.
+
+| Offset | Size | Field           | Type            | Description                                         |
+| :----: | :--: | :-------------- | :-------------- | :-------------------------------------------------- |
+|  `0`   |  1   | `pixels_left`   | `uint8_t`       | Pixels this client can place right now              |
+|  `1`   |  1   | `pixel_budget`  | `uint8_t`       | Most pixels a client can hold                       |
+|  `2`   |  4   | `next_pixel_ms` | `uint32_t` (BE) | ms until one more pixel comes back (`0` if full)    |
+|  `6`   |  4   | `refill_ms`     | `uint32_t` (BE) | ms for one pixel to come back                       |
 
 > **Server can reuse:** `common/protocol.h` and `common/protocol.c` provide `proto_encode_*` and `proto_decode_*` helpers for all messages above (`Makefile` compiles `common/*.c` into `bin/server` automatically).
 
@@ -177,6 +214,8 @@ Every player sees everyone's mouse position on the canvas. Positions are in **ca
 - `void net_client_poll(NetClient *nc, uint32_t dt_ms)` — call **once per frame**. Drives discovery, connecting, handshaking, sending, receiving, canvas updates, and the cooldown countdown without blocking Raylib.
 - `bool net_client_send_pixel(NetClient *nc, uint16_t x, uint16_t y, uint8_t color)` — queues a pixel placement request.
 - `void net_client_set_cursor(NetClient *nc, bool on_canvas, uint16_t x, uint16_t y)` — call **once per frame** with the mouse position in canvas pixels (`on_canvas = false` when the mouse is off the canvas). `net_client` decides when to send it: right after `WELCOME`, on movement at most every 50 ms, at least once a second, and once hidden when the mouse leaves the canvas.
+- `bool net_client_set_name(NetClient *nc, const char *name)` — sets the name sent in `MSG_HELLO`; call it before `net_client_discover()`. Returns `false` if `proto_name_is_valid()` rejects it. `NET_EVENT_NAME_TAKEN` means someone with that name is already playing: pick another name and discover again.
+- `const char *net_client_player_name(const NetClient *nc, uint32_t client_id)` — the name of a player who is online, or `NULL`. Use it for cursor labels and the activity feed.
 - `size_t net_client_get_cursors(const NetClient *nc, ProtoCursor *out, size_t out_cap)` — copies everyone else's cursors from the latest `CURSOR_BATCH` (your own is left out) and returns how many. `PROTO_CURSOR_BATCH_MAX` is enough room. Empty while disconnected.
 - `const NetClientView *net_client_get_view(const NetClient *nc)` — read-only struct containing:
   - `state` (`NET_STATE_DISCONNECTED`, `DISCOVERING`, `CONNECTING`, `HANDSHAKING`, `SYNCING`, `CONNECTED`, `ERROR`)
@@ -186,7 +225,8 @@ Every player sees everyone's mouse position on the canvas. Positions are in **ca
   - `status_message`, `last_error`
 - `void net_client_clear_dirty(NetClient *nc)` — call after re-rendering/uploading the canvas texture.
 - `bool net_client_get_pixel(const NetClient *nc, uint16_t x, uint16_t y, uint8_t *out_color)` — bounds-checked pixel read.
-- `bool net_client_pop_event(NetClient *nc, NetEvent *out_event)` — optional discrete event queue (`NET_EVENT_SERVER_FOUND`, `CONNECTED`, `SNAPSHOT_RECEIVED`, `PIXEL_UPDATE`, `PLACE_ACK`, `PLACE_REJECT`, `DISCONNECTED`, `ERROR`).
+- `bool net_client_pop_event(NetClient *nc, NetEvent *out_event)` — optional discrete event queue (`NET_EVENT_SERVER_FOUND`, `CONNECTED`, `SNAPSHOT_RECEIVED`, `PIXEL_UPDATE`, `PLACE_ACK`, `PLACE_REJECT`, `DISCONNECTED`, `ERROR`, `PLAYER_JOINED`, `PLAYER_LEFT`, `NAME_TAKEN`). `PLAYER_JOINED` and `PLAYER_LEFT` carry `data.player` (ID and name).
+- The view also has `player_name`, and the pixel budget: `pixels_left`, `pixel_budget`, `next_pixel_ms` and `refill_ms`, counted down every poll. `pixel_budget` is `0` until the first `MSG_BUDGET` arrives.
 
 ### Default Palette (`PROTO_DEFAULT_PALETTE`)
 

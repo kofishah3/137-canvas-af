@@ -1,6 +1,6 @@
 # canvas
 
-A shared pixel canvas, like r/place. A C server holds the canvas and each player's cooldown. Clients connect, place one pixel at a time, and see everyone's changes live.
+A shared pixel canvas, like r/place. A C server holds the canvas and each player's pixel budget. Clients connect, place pixels, and see everyone's changes live.
 
 - **TCP**: joining, loading the canvas, placing pixels, pixel updates
 - **UDP**: live cursor positions
@@ -59,9 +59,9 @@ On Windows, run these in the MSYS2 UCRT64 terminal. You'll get `bin/server.exe` 
 ./bin/server
 ./bin/client
 ```
-Start the server first. Clients find it on their own (UDP broadcast on port 7779), so nobody types an IP address. Run several clients to see pixels show up on every window.
+Start the server first. Each client asks for a name, then finds the server on its own (UDP broadcast on port 7779), so nobody types an IP address. Run several clients to see pixels show up on every window. "Done / next person" logs out for the next visitor, and so does a minute without input.
 
-To change the cooldown (in milliseconds), run `./bin/server -c 2000`. How the server works is in [SERVER_NETWORKING.md](SERVER_NETWORKING.md).
+Each player can place up to a few pixels at once, and gets one back every few seconds. `-p` sets how many (default `1`, a plain cooldown) and `-c` how long one takes to come back in milliseconds, e.g. `./bin/server -p 10 -c 3000`. How the server works is in [SERVER_NETWORKING.md](SERVER_NETWORKING.md).
 
 The canvas is saved to `canvas.bin` every few seconds and when you stop the server, and loaded again the next time it starts. To use another file, run `./bin/server -f my_canvas.bin`. To start with a blank canvas, delete the file.
 

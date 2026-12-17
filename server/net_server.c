@@ -103,17 +103,22 @@ static void log_reply(NetServer *ns, int slot, const uint8_t *data, size_t len)
 
     if (data[0] == MSG_WELCOME && proto_decode_welcome(payload, payload_len, &w))
     {
-        log_msg("%s joined as client #%u", ns->conns[slot].addr, (unsigned)w.client_id);
+        log_msg("%s joined as %s (#%u)", ns->conns[slot].addr, ns->game.clients[slot].name,
+                (unsigned)w.client_id);
     }
     else if (data[0] == MSG_PIXEL_UPDATE && proto_decode_pixel_update(payload, payload_len, &u))
     {
-        log_msg("client #%u placed color %u at (%u, %u)", (unsigned)u.placed_by_client_id,
+        log_msg("%s placed color %u at (%u, %u)", ns->game.clients[slot].name,
                 (unsigned)u.color, (unsigned)u.x, (unsigned)u.y);
     }
     else if (data[0] == MSG_PLACE_REJECT && proto_decode_place_reject(payload, payload_len, &r))
     {
-        log_msg("client #%u rejected: %s", (unsigned)ns->game.clients[slot].id,
+        log_msg("%s rejected: %s", ns->game.clients[slot].name,
                 proto_reject_reason_str(r.reason));
+    }
+    else if (data[0] == MSG_NAME_TAKEN)
+    {
+        log_msg("%s tried a name that is already playing", ns->conns[slot].addr);
     }
 }
 
@@ -261,7 +266,9 @@ static void conn_read(NetServer *ns, int slot)
 static void conn_close(NetServer *ns, int slot)
 {
     NetConn *c = &ns->conns[slot];
-    uint32_t id = ns->game.clients[slot].id;
+    bool joined = ns->game.clients[slot].joined;
+    char name[PROTO_NAME_MAX + 1];
+    snprintf(name, sizeof(name), "%s", ns->game.clients[slot].name);
     const char *reason = c->drop_reason ? c->drop_reason : "server shutting down";
 
     game_on_disconnect(&ns->game, slot);
@@ -275,9 +282,9 @@ static void conn_close(NetServer *ns, int slot)
     c->drop_reason = NULL;
     c->has_cursor_addr = false;
 
-    if (id != 0)
+    if (joined)
     {
-        log_msg("client #%u left: %s (%d online)", (unsigned)id, reason, online_count(ns));
+        log_msg("%s left: %s (%d online)", name, reason, online_count(ns));
     }
     else
     {
@@ -456,7 +463,7 @@ static net_socket_t open_socket(int type, uint16_t port)
 }
 
 NetServer *net_server_create(uint16_t tcp_port, uint16_t width, uint16_t height,
-                             uint32_t cooldown_ms)
+                             uint32_t cooldown_ms, uint8_t pixel_budget)
 {
     if (net_platform_init() != 0)
     {
@@ -482,6 +489,7 @@ NetServer *net_server_create(uint16_t tcp_port, uint16_t width, uint16_t height,
         net_platform_cleanup();
         return NULL;
     }
+    game_set_pixel_budget(&ns->game, pixel_budget);
     ns->listen_sock = open_socket(SOCK_STREAM, tcp_port);
     if (ns->listen_sock == NET_INVALID_SOCKET)
     {

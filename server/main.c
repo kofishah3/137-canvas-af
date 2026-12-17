@@ -19,7 +19,27 @@ static void on_signal(int sig)
     g_running = 0;
 }
 
-static bool parse_args(int argc, char **argv, uint32_t *cooldown_ms, const char **canvas_file)
+typedef struct
+{
+    uint32_t cooldown_ms;
+    uint8_t pixel_budget;
+    const char *canvas_file;
+} ServerOptions;
+
+static bool parse_number(const char *text, unsigned long min, unsigned long max,
+                         unsigned long *out)
+{
+    char *end = NULL;
+    unsigned long number = strtoul(text, &end, 10);
+    if (end == text || *end != '\0' || number < min || number > max)
+    {
+        return false;
+    }
+    *out = number;
+    return true;
+}
+
+static bool parse_args(int argc, char **argv, ServerOptions *options)
 {
     for (int i = 1; i < argc; i += 2)
     {
@@ -29,20 +49,19 @@ static bool parse_args(int argc, char **argv, uint32_t *cooldown_ms, const char 
         }
         const char *flag = argv[i];
         const char *value = argv[i + 1];
+        unsigned long number = 0;
 
-        if (strcmp(flag, "-c") == 0)
+        if (strcmp(flag, "-c") == 0 && parse_number(value, 0, UINT32_MAX, &number))
         {
-            char *end = NULL;
-            unsigned long ms = strtoul(value, &end, 10);
-            if (end == value || *end != '\0')
-            {
-                return false;
-            }
-            *cooldown_ms = (uint32_t)ms;
+            options->cooldown_ms = (uint32_t)number;
+        }
+        else if (strcmp(flag, "-p") == 0 && parse_number(value, 1, UINT8_MAX, &number))
+        {
+            options->pixel_budget = (uint8_t)number;
         }
         else if (strcmp(flag, "-f") == 0)
         {
-            *canvas_file = value;
+            options->canvas_file = value;
         }
         else
         {
@@ -80,17 +99,23 @@ static void save_canvas(NetServer *ns, const char *canvas_file)
 
 int main(int argc, char **argv)
 {
-    uint32_t cooldown_ms = GAME_DEFAULT_COOLDOWN_MS;
-    const char *canvas_file = DEFAULT_CANVAS_FILE;
+    ServerOptions options = {
+        .cooldown_ms = GAME_DEFAULT_COOLDOWN_MS,
+        .pixel_budget = GAME_DEFAULT_PIXEL_BUDGET,
+        .canvas_file = DEFAULT_CANVAS_FILE,
+    };
 
-    if (!parse_args(argc, argv, &cooldown_ms, &canvas_file))
+    if (!parse_args(argc, argv, &options))
     {
-        fprintf(stderr, "usage: %s [-c cooldown_ms] [-f canvas_file]\n", argv[0]);
+        fprintf(stderr, "usage: %s [-c cooldown_ms] [-p pixel_budget] [-f canvas_file]\n",
+                argv[0]);
         return 2;
     }
+    const char *canvas_file = options.canvas_file;
 
     NetServer *ns = net_server_create((uint16_t)PROTO_DEFAULT_TCP_PORT, GAME_DEFAULT_WIDTH,
-                                      GAME_DEFAULT_HEIGHT, cooldown_ms);
+                                      GAME_DEFAULT_HEIGHT, options.cooldown_ms,
+                                      options.pixel_budget);
     if (ns == NULL)
     {
         fprintf(stderr, "server failed to start\n");
@@ -99,8 +124,10 @@ int main(int argc, char **argv)
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
-    printf("canvas server: %ux%u canvas, %u ms cooldown, TCP %u, discovery UDP %u\n",
-           (unsigned)GAME_DEFAULT_WIDTH, (unsigned)GAME_DEFAULT_HEIGHT, (unsigned)cooldown_ms,
+    printf("canvas server: %ux%u canvas, %u pixel(s), one back every %u ms, TCP %u, "
+           "discovery UDP %u\n",
+           (unsigned)GAME_DEFAULT_WIDTH, (unsigned)GAME_DEFAULT_HEIGHT,
+           (unsigned)options.pixel_budget, (unsigned)options.cooldown_ms,
            (unsigned)PROTO_DEFAULT_TCP_PORT, (unsigned)PROTO_DEFAULT_DISCOVERY_PORT);
     load_canvas(ns, canvas_file);
     printf("press Ctrl+C to stop\n");

@@ -1,5 +1,7 @@
 #include "game.h"
 
+#include <ctype.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -36,17 +38,38 @@ static void send_reject(Game *g, int slot, uint8_t reason, uint32_t remaining_ms
     send_to(g, slot, buf, proto_encode_place_reject(buf, sizeof(buf), &rej));
 }
 
-static IpCooldown *ip_cooldown_entry(Game *g, uint32_t ip)
+static bool names_match(const char *a, const char *b)
 {
-    IpCooldown *soonest = &g->ip_cooldowns[0];
+    for (; *a != '\0' && *b != '\0'; a++, b++)
+    {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b))
+        {
+            return false;
+        }
+    }
+    return *a == *b;
+}
+
+static bool is_same_player(const RememberedBudget *entry, const ClientState *cl)
+{
+    if (cl->chose_name)
+    {
+        return names_match(entry->name, cl->name);
+    }
+    return entry->name[0] == '\0' && entry->ip == cl->ip;
+}
+
+static RememberedBudget *budget_entry_for(Game *g, const ClientState *cl)
+{
+    RememberedBudget *soonest = &g->remembered_budgets[0];
     for (int i = 0; i < MAX_CLIENTS; i++)
     {
-        IpCooldown *entry = &g->ip_cooldowns[i];
-        if (entry->ip == ip)
+        RememberedBudget *entry = &g->remembered_budgets[i];
+        if (is_same_player(entry, cl))
         {
             return entry;
         }
-        if (entry->next_place_ms < soonest->next_place_ms)
+        if (entry->budget_full_ms < soonest->budget_full_ms)
         {
             soonest = entry;
         }
@@ -54,26 +77,111 @@ static IpCooldown *ip_cooldown_entry(Game *g, uint32_t ip)
     return soonest;
 }
 
-static void remember_cooldown(Game *g, uint32_t ip, uint64_t next_place_ms)
+static void remember_budget(Game *g, const ClientState *cl)
 {
-    IpCooldown *entry = ip_cooldown_entry(g, ip);
-    if (next_place_ms > entry->next_place_ms)
+    RememberedBudget *entry = budget_entry_for(g, cl);
+    if (cl->budget_full_ms > entry->budget_full_ms)
     {
-        entry->ip = ip;
-        entry->next_place_ms = next_place_ms;
+        snprintf(entry->name, sizeof(entry->name), "%s", cl->chose_name ? cl->name : "");
+        entry->ip = cl->ip;
+        entry->budget_full_ms = cl->budget_full_ms;
     }
 }
 
-static uint64_t remembered_cooldown(const Game *g, uint32_t ip)
+static uint64_t remembered_budget(const Game *g, const ClientState *cl)
 {
     for (int i = 0; i < MAX_CLIENTS; i++)
     {
-        if (g->ip_cooldowns[i].ip == ip)
+        if (is_same_player(&g->remembered_budgets[i], cl))
         {
-            return g->ip_cooldowns[i].next_place_ms;
+            return g->remembered_budgets[i].budget_full_ms;
         }
     }
     return 0;
+}
+
+static bool name_in_use(const Game *g, const char *name)
+{
+    for (int i = 0; i < MAX_CLIENTS; i++)
+    {
+        if (g->clients[i].joined && names_match(g->clients[i].name, name))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void send_player_joined(Game *g, int to_slot, const ClientState *player)
+{
+    ProtoPlayer msg = {.client_id = player->id};
+    snprintf(msg.name, sizeof(msg.name), "%s", player->name);
+    uint8_t buf[PROTO_HEADER_SIZE + PROTO_PLAYER_JOINED_MAX_PAYLOAD_SIZE];
+    size_t len = proto_encode_player_joined(buf, sizeof(buf), &msg);
+    if (to_slot >= 0)
+    {
+        send_to(g, to_slot, buf, len);
+    }
+    else
+    {
+        broadcast(g, buf, len);
+    }
+}
+
+static void send_player_list(Game *g, int to_slot)
+{
+    for (int i = 0; i < MAX_CLIENTS; i++)
+    {
+        if (g->clients[i].joined)
+        {
+            send_player_joined(g, to_slot, &g->clients[i]);
+        }
+    }
+}
+
+static uint64_t ms_until_budget_full(const ClientState *cl, uint64_t now_ms)
+{
+    return cl->budget_full_ms > now_ms ? cl->budget_full_ms - now_ms : 0;
+}
+
+static uint64_t pixels_missing(const Game *g, const ClientState *cl, uint64_t now_ms)
+{
+    uint64_t wait = ms_until_budget_full(cl, now_ms);
+    if (g->cooldown_ms == 0)
+    {
+        return 0;
+    }
+    return (wait + g->cooldown_ms - 1) / g->cooldown_ms;
+}
+
+uint8_t game_pixels_left(const Game *g, int slot, uint64_t now_ms)
+{
+    uint64_t missing = pixels_missing(g, &g->clients[slot], now_ms);
+    return missing >= g->pixel_budget ? 0 : (uint8_t)(g->pixel_budget - missing);
+}
+
+uint32_t game_next_pixel_ms(const Game *g, int slot, uint64_t now_ms)
+{
+    const ClientState *cl = &g->clients[slot];
+    uint64_t missing = pixels_missing(g, cl, now_ms);
+    if (missing == 0)
+    {
+        return 0;
+    }
+    uint64_t missing_after_next = (missing > g->pixel_budget ? g->pixel_budget : missing) - 1;
+    return (uint32_t)(ms_until_budget_full(cl, now_ms) - missing_after_next * g->cooldown_ms);
+}
+
+static void send_budget(Game *g, int slot, uint64_t now_ms)
+{
+    ProtoBudget budget = {
+        .pixels_left = game_pixels_left(g, slot, now_ms),
+        .pixel_budget = g->pixel_budget,
+        .next_pixel_ms = game_next_pixel_ms(g, slot, now_ms),
+        .refill_ms = g->cooldown_ms,
+    };
+    uint8_t buf[PROTO_HEADER_SIZE + PROTO_BUDGET_PAYLOAD_SIZE];
+    send_to(g, slot, buf, proto_encode_budget(buf, sizeof(buf), &budget));
 }
 
 static uint32_t assign_client_id(Game *g)
@@ -85,7 +193,8 @@ static uint32_t assign_client_id(Game *g)
     return g->next_client_id++;
 }
 
-static bool handle_hello(Game *g, int slot, const uint8_t *payload, size_t payload_len)
+static bool handle_hello(Game *g, int slot, const uint8_t *payload, size_t payload_len,
+                         uint64_t now_ms)
 {
     ClientState *cl = &g->clients[slot];
     ProtoHello hello;
@@ -97,6 +206,12 @@ static bool handle_hello(Game *g, int slot, const uint8_t *payload, size_t paylo
     if (!proto_decode_hello(payload, payload_len, &hello) || hello.proto_version != PROTO_VERSION)
     {
         return false;
+    }
+    if (hello.name[0] != '\0' && name_in_use(g, hello.name))
+    {
+        uint8_t taken[PROTO_HEADER_SIZE];
+        send_to(g, slot, taken, proto_encode_name_taken(taken, sizeof(taken)));
+        return true;
     }
 
     ProtoWelcome welcome = {
@@ -117,9 +232,23 @@ static bool handle_hello(Game *g, int slot, const uint8_t *payload, size_t paylo
     }
 
     cl->id = welcome.client_id;
+    cl->chose_name = hello.name[0] != '\0';
+    if (cl->chose_name)
+    {
+        snprintf(cl->name, sizeof(cl->name), "%s", hello.name);
+    }
+    else
+    {
+        snprintf(cl->name, sizeof(cl->name), "Player %u", (unsigned)cl->id);
+    }
+    cl->budget_full_ms = remembered_budget(g, cl);
+
     send_to(g, slot, buf, welcome_len);
     send_to(g, slot, g->snapshot_buf, snapshot_len);
+    send_budget(g, slot, now_ms);
+    send_player_list(g, slot);
     cl->joined = true;
+    send_player_joined(g, -1, cl);
     return true;
 }
 
@@ -144,19 +273,23 @@ static bool handle_place_pixel(Game *g, int slot, const uint8_t *payload, size_t
         send_reject(g, slot, REJECT_INVALID_COLOR, 0);
         return true;
     }
-    if (now_ms < cl->next_place_ms)
+    if (game_pixels_left(g, slot, now_ms) == 0)
     {
-        send_reject(g, slot, REJECT_COOLDOWN, (uint32_t)(cl->next_place_ms - now_ms));
+        send_reject(g, slot, REJECT_COOLDOWN, game_next_pixel_ms(g, slot, now_ms));
+        send_budget(g, slot, now_ms);
         return true;
     }
 
     canvas_set(&g->canvas, req.x, req.y, req.color);
     g->unsaved_changes = true;
-    cl->next_place_ms = now_ms + g->cooldown_ms;
+    uint64_t budget_start_ms = cl->budget_full_ms > now_ms ? cl->budget_full_ms : now_ms;
+    cl->budget_full_ms = budget_start_ms + g->cooldown_ms;
 
-    ProtoPlaceAck ack = {g->cooldown_ms};
+    bool budget_empty = game_pixels_left(g, slot, now_ms) == 0;
+    ProtoPlaceAck ack = {budget_empty ? game_next_pixel_ms(g, slot, now_ms) : 0};
     uint8_t ack_buf[PROTO_HEADER_SIZE + PROTO_PLACE_ACK_PAYLOAD_SIZE];
     send_to(g, slot, ack_buf, proto_encode_place_ack(ack_buf, sizeof(ack_buf), &ack));
+    send_budget(g, slot, now_ms);
 
     ProtoPixelUpdate upd = {req.x, req.y, req.color, cl->id};
     uint8_t upd_buf[PROTO_HEADER_SIZE + PROTO_PIXEL_UPDATE_PAYLOAD_SIZE];
@@ -193,10 +326,16 @@ bool game_init(Game *g, uint16_t width, uint16_t height, uint32_t cooldown_ms,
 
     g->next_client_id = 1;
     g->cooldown_ms = cooldown_ms;
+    g->pixel_budget = (uint8_t)GAME_DEFAULT_PIXEL_BUDGET;
     g->palette_size = (uint8_t)PROTO_PALETTE_MAX;
     g->send = send;
     g->net_ctx = net_ctx;
     return true;
+}
+
+void game_set_pixel_budget(Game *g, uint8_t pixel_budget)
+{
+    g->pixel_budget = pixel_budget > 0 ? pixel_budget : 1;
 }
 
 void game_free(Game *g)
@@ -220,7 +359,6 @@ void game_on_connect(Game *g, int slot, uint32_t ip)
     memset(cl, 0, sizeof(*cl));
     cl->in_use = true;
     cl->ip = ip;
-    cl->next_place_ms = remembered_cooldown(g, ip);
 }
 
 void game_on_disconnect(Game *g, int slot)
@@ -230,9 +368,12 @@ void game_on_disconnect(Game *g, int slot)
         return;
     }
     ClientState *cl = &g->clients[slot];
-    if (cl->in_use)
+    if (cl->joined)
     {
-        remember_cooldown(g, cl->ip, cl->next_place_ms);
+        remember_budget(g, cl);
+        cl->joined = false;
+        uint8_t buf[PROTO_HEADER_SIZE + PROTO_PLAYER_LEFT_PAYLOAD_SIZE];
+        broadcast(g, buf, proto_encode_player_left(buf, sizeof(buf), cl->id));
     }
     if (cl->cursor_visible)
     {
@@ -252,7 +393,7 @@ bool game_on_message(Game *g, int slot, uint8_t type,
     switch (type)
     {
     case MSG_HELLO:
-        return handle_hello(g, slot, payload, payload_len);
+        return handle_hello(g, slot, payload, payload_len, now_ms);
     case MSG_PLACE_PIXEL:
         return handle_place_pixel(g, slot, payload, payload_len, now_ms);
     default:
