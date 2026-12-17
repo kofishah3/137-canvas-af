@@ -8,6 +8,7 @@
 #define MAX_SENT 32
 #define TEST_IP 0x0100007Fu
 #define OTHER_IP 0x0201A8C0u
+#define TEST_CANVAS_FILE "test_canvas.bin"
 
 typedef struct
 {
@@ -327,6 +328,124 @@ static void test_full_cooldown_memory_forgets_soonest(void)
     game_free(&g);
 }
 
+static bool file_exists(const char *path)
+{
+    FILE *file = fopen(path, "rb");
+    if (file == NULL)
+    {
+        return false;
+    }
+    fclose(file);
+    return true;
+}
+
+static void write_file(const char *path, const uint8_t *data, size_t len)
+{
+    FILE *file = fopen(path, "wb");
+    fwrite(data, 1, len, file);
+    fclose(file);
+}
+
+static void test_canvas_save_and_load(void)
+{
+    Canvas saved;
+    Canvas loaded;
+    CHECK(canvas_init(&saved, 4, 3));
+    CHECK(canvas_init(&loaded, 4, 3));
+    canvas_set(&saved, 0, 0, 5);
+    canvas_set(&saved, 3, 2, 15);
+
+    CHECK(canvas_save(&saved, TEST_CANVAS_FILE));
+    CHECK(!file_exists(TEST_CANVAS_FILE ".tmp"));
+    CHECK(canvas_load(&loaded, TEST_CANVAS_FILE, PROTO_PALETTE_MAX) == CANVAS_LOADED);
+    CHECK(memcmp(saved.pixels, loaded.pixels, canvas_pixel_count(&saved)) == 0);
+
+    canvas_set(&saved, 1, 1, 9);
+    CHECK(canvas_save(&saved, TEST_CANVAS_FILE));
+    CHECK(canvas_load(&loaded, TEST_CANVAS_FILE, PROTO_PALETTE_MAX) == CANVAS_LOADED);
+    CHECK(canvas_get(&loaded, 1, 1) == 9);
+
+    remove(TEST_CANVAS_FILE);
+    canvas_free(&saved);
+    canvas_free(&loaded);
+}
+
+static void test_canvas_load_rejects_bad_files(void)
+{
+    Canvas c;
+    Canvas other_size;
+    CHECK(canvas_init(&c, 4, 3));
+    CHECK(canvas_init(&other_size, 3, 4));
+
+    remove(TEST_CANVAS_FILE);
+    CHECK(canvas_load(&c, TEST_CANVAS_FILE, PROTO_PALETTE_MAX) == CANVAS_FILE_MISSING);
+
+    CHECK(canvas_save(&other_size, TEST_CANVAS_FILE));
+    CHECK(canvas_load(&c, TEST_CANVAS_FILE, PROTO_PALETTE_MAX) == CANVAS_FILE_INVALID);
+
+    canvas_set(&c, 2, 2, 20);
+    CHECK(canvas_save(&c, TEST_CANVAS_FILE));
+    canvas_set(&c, 2, 2, 0);
+    CHECK(canvas_load(&c, TEST_CANVAS_FILE, PROTO_PALETTE_MAX) == CANVAS_FILE_INVALID);
+    CHECK(canvas_get(&c, 2, 2) == 0);
+
+    const uint8_t too_short[] = {'C', 'N', 'V', 'S', 0, 4, 0, 3, 1, 1};
+    write_file(TEST_CANVAS_FILE, too_short, sizeof(too_short));
+    CHECK(canvas_load(&c, TEST_CANVAS_FILE, PROTO_PALETTE_MAX) == CANVAS_FILE_INVALID);
+    CHECK(canvas_get(&c, 0, 0) == 0);
+
+    const uint8_t not_a_canvas[] = "hello, this is not a canvas";
+    write_file(TEST_CANVAS_FILE, not_a_canvas, sizeof(not_a_canvas));
+    CHECK(canvas_load(&c, TEST_CANVAS_FILE, PROTO_PALETTE_MAX) == CANVAS_FILE_INVALID);
+
+    remove(TEST_CANVAS_FILE);
+    canvas_free(&c);
+    canvas_free(&other_size);
+}
+
+static void test_game_saves_only_after_changes(void)
+{
+    Game g;
+    Outbox out = {0};
+    CHECK(game_init(&g, 16, 8, 5000, capture_send, &out));
+    remove(TEST_CANVAS_FILE);
+
+    CHECK(game_save_canvas(&g, TEST_CANVAS_FILE));
+    CHECK(!file_exists(TEST_CANVAS_FILE));
+
+    join(&g, 0, TEST_IP);
+    CHECK(send_place(&g, 0, 5, 6, 7, 0));
+    CHECK(game_save_canvas(&g, TEST_CANVAS_FILE));
+    CHECK(file_exists(TEST_CANVAS_FILE));
+
+    remove(TEST_CANVAS_FILE);
+    CHECK(game_save_canvas(&g, TEST_CANVAS_FILE));
+    CHECK(!file_exists(TEST_CANVAS_FILE));
+    game_free(&g);
+}
+
+static void test_game_restores_saved_canvas(void)
+{
+    Game before;
+    Game after;
+    Outbox out = {0};
+    CHECK(game_init(&before, 16, 8, 5000, capture_send, &out));
+    CHECK(game_init(&after, 16, 8, 5000, capture_send, &out));
+
+    join(&before, 0, TEST_IP);
+    CHECK(send_place(&before, 0, 5, 6, 7, 0));
+    CHECK(game_save_canvas(&before, TEST_CANVAS_FILE));
+
+    CHECK(game_load_canvas(&after, TEST_CANVAS_FILE) == CANVAS_LOADED);
+    CHECK(canvas_get(&after.canvas, 5, 6) == 7);
+    CHECK(game_save_canvas(&after, TEST_CANVAS_FILE ".unused"));
+    CHECK(!file_exists(TEST_CANVAS_FILE ".unused"));
+
+    remove(TEST_CANVAS_FILE);
+    game_free(&before);
+    game_free(&after);
+}
+
 int main(void)
 {
     test_canvas();
@@ -339,6 +458,10 @@ int main(void)
     test_clients_on_one_ip_have_separate_cooldowns();
     test_leaving_without_placing_sets_no_cooldown();
     test_full_cooldown_memory_forgets_soonest();
+    test_canvas_save_and_load();
+    test_canvas_load_rejects_bad_files();
+    test_game_saves_only_after_changes();
+    test_game_restores_saved_canvas();
 
     if (failures == 0)
     {

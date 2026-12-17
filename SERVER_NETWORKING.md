@@ -10,7 +10,7 @@ This document describes how the **server networking** module works: the sockets 
 | :---------------------- | :------------------------------------------------------------------------------------------------ |
 | `server/net_server.h`   | Public API: create, poll, destroy.                                                                |
 | `server/net_server.c`   | TCP listener, `select()` loop, per-client buffers, framing, disconnects, UDP discovery replies.   |
-| `server/main.c`         | Reads `-c cooldown_ms`, starts the server, calls `net_server_poll()` until Ctrl+C.                |
+| `server/main.c`         | Reads `-c cooldown_ms` and `-f canvas_file`, loads the saved canvas, calls `net_server_poll()` until Ctrl+C, saves the canvas every 5 s and on exit. |
 | `server/game.c`         | Canvas, cooldowns, validation and broadcasts (Canvas State & Server Logic). Has no sockets.       |
 
 `net_server.c` owns the sockets and `game.c` owns the rules. They meet in two places:
@@ -104,7 +104,10 @@ This works like ARP: a broadcast question to everyone, a unicast answer from the
 make server
 ./bin/server            # 5000 ms cooldown
 ./bin/server -c 2000    # 2000 ms cooldown
+./bin/server -f my.bin  # save the canvas to my.bin instead of canvas.bin
 ```
+
+The canvas is saved to `canvas.bin` (8-byte header `CNVS` + width + height, then one byte per pixel). It is written only when a pixel changed since the last save, every 5 seconds and on Ctrl+C. Each save writes `canvas.bin.tmp` first and then renames it, so a crash mid-save leaves the old file intact. On start, a missing file means a blank canvas; a damaged file, or one saved at a different size, is ignored and replaced at the next save.
 
 The server prints one line per event:
 

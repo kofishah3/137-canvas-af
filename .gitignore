@@ -1,3 +1,6 @@
 bin/
 *.o
 *.exe
+canvas.bin
+canvas.bin.tmp
+test_canvas.bin*

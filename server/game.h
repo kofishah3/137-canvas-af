@@ -37,6 +37,7 @@ typedef struct
     uint32_t next_client_id;
     uint32_t cooldown_ms;
     uint8_t palette_size;
+    bool unsaved_changes;
     uint8_t *snapshot_buf;
     size_t snapshot_cap;
     SendFn send;
@@ -50,5 +51,7 @@ void game_on_connect(Game *g, int slot, uint32_t ip);
 void game_on_disconnect(Game *g, int slot);
 bool game_on_message(Game *g, int slot, uint8_t type,
                      const uint8_t *payload, size_t payload_len, uint64_t now_ms);
+CanvasLoadResult game_load_canvas(Game *g, const char *path);
+bool game_save_canvas(Game *g, const char *path);
 
 #endif
