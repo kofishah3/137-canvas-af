@@ -107,7 +107,7 @@ make server
 ./bin/server -f my.bin  # save the canvas to my.bin instead of canvas.bin
 ```
 
-The canvas is saved to `canvas.bin` (8-byte header `CNVS` + width + height, then one byte per pixel). It is written only when a pixel changed since the last save, every 5 seconds and on Ctrl+C. Each save writes `canvas.bin.tmp` first and then renames it, so a crash mid-save leaves the old file intact. On start, a missing file means a blank canvas; a damaged file, or one saved at a different size, is ignored and replaced at the next save.
+The canvas is saved to `canvas.bin` (8-byte header `CNVS` + width + height, then one byte per pixel). It is written only when a pixel changed since the last save, every 5 seconds and on Ctrl+C. Each save writes `canvas.bin.tmp` first and then swaps it in over `canvas.bin` in one step, so a crash mid-save leaves either the old file or the new one, never neither. On start, a missing file means a blank canvas; a damaged file, or one saved at a different size, is ignored and replaced at the next save.
 
 The server prints one line per event:
 

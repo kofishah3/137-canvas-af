@@ -4,6 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #define CANVAS_FILE_MAGIC "CNVS"
 #define CANVAS_FILE_HEADER_SIZE 8u
 
@@ -66,6 +70,15 @@ static void write_header(uint8_t *header, uint16_t width, uint16_t height)
     header[7] = (uint8_t)height;
 }
 
+static bool replace_file(const char *from, const char *to)
+{
+#ifdef _WIN32
+    return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    return rename(from, to) == 0;
+#endif
+}
+
 bool canvas_save(const Canvas *c, const char *path)
 {
     char temp_path[512];
@@ -95,8 +108,12 @@ bool canvas_save(const Canvas *c, const char *path)
         return false;
     }
 
-    remove(path);
-    return rename(temp_path, path) == 0;
+    if (!replace_file(temp_path, path))
+    {
+        remove(temp_path);
+        return false;
+    }
+    return true;
 }
 
 static bool read_pixels(FILE *file, const Canvas *c, uint8_t *pixels, uint8_t color_count)
