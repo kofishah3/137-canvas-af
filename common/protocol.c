@@ -73,18 +73,74 @@ bool proto_decode_header(const uint8_t *src, size_t src_len, ProtoFrameHeader *o
     return true;
 }
 
+bool proto_name_is_valid(const char *name)
+{
+    if (name == NULL)
+    {
+        return false;
+    }
+    size_t len = strlen(name);
+    if (len == 0 || len > PROTO_NAME_MAX || name[0] == ' ' || name[len - 1] == ' ')
+    {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++)
+    {
+        if (name[i] < ' ' || name[i] > '~')
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static size_t write_name(uint8_t *dst, const char *name)
+{
+    size_t len = strlen(name);
+    dst[0] = (uint8_t)len;
+    memcpy(dst + 1, name, len);
+    return 1 + len;
+}
+
+static bool read_name(const uint8_t *src, size_t available, char *out)
+{
+    if (available < 1)
+    {
+        return false;
+    }
+    size_t len = src[0];
+    if (len > PROTO_NAME_MAX || available != 1 + len)
+    {
+        return false;
+    }
+    memcpy(out, src + 1, len);
+    out[len] = '\0';
+    return proto_name_is_valid(out);
+}
+
 size_t proto_encode_hello(uint8_t *dst, size_t dst_cap, const ProtoHello *msg)
 {
-    const size_t total = PROTO_HEADER_SIZE + PROTO_HELLO_PAYLOAD_SIZE;
-    if (dst == NULL || msg == NULL || dst_cap < total)
+    if (dst == NULL || msg == NULL)
     {
         return 0;
     }
-    if (!proto_encode_header(dst, dst_cap, (uint8_t)MSG_HELLO, PROTO_HELLO_PAYLOAD_SIZE))
+    bool has_name = msg->name[0] != '\0';
+    if (has_name && !proto_name_is_valid(msg->name))
+    {
+        return 0;
+    }
+    size_t payload_len = has_name ? 2 + strlen(msg->name) : PROTO_HELLO_PAYLOAD_SIZE;
+    const size_t total = PROTO_HEADER_SIZE + payload_len;
+    if (dst_cap < total ||
+        !proto_encode_header(dst, dst_cap, (uint8_t)MSG_HELLO, (uint32_t)payload_len))
     {
         return 0;
     }
     dst[PROTO_HEADER_SIZE] = msg->proto_version;
+    if (has_name)
+    {
+        write_name(dst + PROTO_HEADER_SIZE + 1, msg->name);
+    }
     return total;
 }
 
@@ -209,12 +265,17 @@ size_t proto_encode_canvas_snapshot(uint8_t *dst, size_t dst_cap,
 
 bool proto_decode_hello(const uint8_t *payload, size_t payload_len, ProtoHello *out)
 {
-    if (payload == NULL || out == NULL || payload_len != PROTO_HELLO_PAYLOAD_SIZE)
+    if (payload == NULL || out == NULL || payload_len < PROTO_HELLO_PAYLOAD_SIZE)
     {
         return false;
     }
     out->proto_version = payload[0];
-    return true;
+    out->name[0] = '\0';
+    if (payload_len == PROTO_HELLO_PAYLOAD_SIZE)
+    {
+        return true;
+    }
+    return read_name(payload + 1, payload_len - 1, out->name);
 }
 
 bool proto_decode_place_pixel(const uint8_t *payload, size_t payload_len, ProtoPlacePixel *out)
@@ -301,6 +362,98 @@ bool proto_decode_place_reject(const uint8_t *payload, size_t payload_len, Proto
     }
     out->reason = payload[0];
     out->remaining_ms = proto_read_u32(payload + 1);
+    return true;
+}
+
+size_t proto_encode_budget(uint8_t *dst, size_t dst_cap, const ProtoBudget *msg)
+{
+    const size_t total = PROTO_HEADER_SIZE + PROTO_BUDGET_PAYLOAD_SIZE;
+    if (dst == NULL || msg == NULL || dst_cap < total)
+    {
+        return 0;
+    }
+    if (!proto_encode_header(dst, dst_cap, (uint8_t)MSG_BUDGET, PROTO_BUDGET_PAYLOAD_SIZE))
+    {
+        return 0;
+    }
+    uint8_t *payload = dst + PROTO_HEADER_SIZE;
+    payload[0] = msg->pixels_left;
+    payload[1] = msg->pixel_budget;
+    proto_write_u32(payload + 2, msg->next_pixel_ms);
+    proto_write_u32(payload + 6, msg->refill_ms);
+    return total;
+}
+
+size_t proto_encode_player_joined(uint8_t *dst, size_t dst_cap, const ProtoPlayer *msg)
+{
+    if (dst == NULL || msg == NULL || !proto_name_is_valid(msg->name))
+    {
+        return 0;
+    }
+    size_t payload_len = 5 + strlen(msg->name);
+    const size_t total = PROTO_HEADER_SIZE + payload_len;
+    if (dst_cap < total ||
+        !proto_encode_header(dst, dst_cap, (uint8_t)MSG_PLAYER_JOINED, (uint32_t)payload_len))
+    {
+        return 0;
+    }
+    proto_write_u32(dst + PROTO_HEADER_SIZE, msg->client_id);
+    write_name(dst + PROTO_HEADER_SIZE + 4, msg->name);
+    return total;
+}
+
+bool proto_decode_player_joined(const uint8_t *payload, size_t payload_len, ProtoPlayer *out)
+{
+    if (payload == NULL || out == NULL || payload_len < 5)
+    {
+        return false;
+    }
+    out->client_id = proto_read_u32(payload);
+    return read_name(payload + 4, payload_len - 4, out->name);
+}
+
+size_t proto_encode_player_left(uint8_t *dst, size_t dst_cap, uint32_t client_id)
+{
+    const size_t total = PROTO_HEADER_SIZE + PROTO_PLAYER_LEFT_PAYLOAD_SIZE;
+    if (dst == NULL || dst_cap < total ||
+        !proto_encode_header(dst, dst_cap, (uint8_t)MSG_PLAYER_LEFT,
+                             PROTO_PLAYER_LEFT_PAYLOAD_SIZE))
+    {
+        return 0;
+    }
+    proto_write_u32(dst + PROTO_HEADER_SIZE, client_id);
+    return total;
+}
+
+bool proto_decode_player_left(const uint8_t *payload, size_t payload_len, uint32_t *out_client_id)
+{
+    if (payload == NULL || out_client_id == NULL || payload_len != PROTO_PLAYER_LEFT_PAYLOAD_SIZE)
+    {
+        return false;
+    }
+    *out_client_id = proto_read_u32(payload);
+    return true;
+}
+
+size_t proto_encode_name_taken(uint8_t *dst, size_t dst_cap)
+{
+    if (dst == NULL || !proto_encode_header(dst, dst_cap, (uint8_t)MSG_NAME_TAKEN, 0))
+    {
+        return 0;
+    }
+    return PROTO_HEADER_SIZE;
+}
+
+bool proto_decode_budget(const uint8_t *payload, size_t payload_len, ProtoBudget *out)
+{
+    if (payload == NULL || out == NULL || payload_len != PROTO_BUDGET_PAYLOAD_SIZE)
+    {
+        return false;
+    }
+    out->pixels_left = payload[0];
+    out->pixel_budget = payload[1];
+    out->next_pixel_ms = proto_read_u32(payload + 2);
+    out->refill_ms = proto_read_u32(payload + 6);
     return true;
 }
 

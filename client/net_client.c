@@ -44,6 +44,9 @@ struct NetClient
     ProtoCursor other_cursors[PROTO_CURSOR_BATCH_MAX];
     size_t other_cursor_count;
 
+    ProtoPlayer players[PROTO_CURSOR_BATCH_MAX];
+    size_t player_count;
+
     uint8_t *canvas_buf;
     size_t canvas_buf_cap;
 
@@ -135,6 +138,10 @@ static void close_transport(NetClient *nc)
     }
     nc->cursor_first_send_pending = false;
     nc->other_cursor_count = 0;
+    nc->player_count = 0;
+    nc->view.pixel_budget = 0;
+    nc->view.pixels_left = 0;
+    nc->view.next_pixel_ms = 0;
     nc->disc_port = 0;
     nc->disc_probe_elapsed_ms = 0;
     nc->rx_len = 0;
@@ -274,10 +281,10 @@ static bool enqueue_tx(NetClient *nc, const uint8_t *data, size_t len)
 
 static bool start_handshake(NetClient *nc)
 {
-    ProtoHello hello;
-    hello.proto_version = (uint8_t)PROTO_VERSION;
+    ProtoHello hello = {.proto_version = (uint8_t)PROTO_VERSION};
+    copy_str(hello.name, sizeof(hello.name), nc->view.player_name);
 
-    uint8_t frame[PROTO_HEADER_SIZE + PROTO_HELLO_PAYLOAD_SIZE];
+    uint8_t frame[PROTO_HEADER_SIZE + PROTO_HELLO_MAX_PAYLOAD_SIZE];
     size_t n = proto_encode_hello(frame, sizeof(frame), &hello);
     if (n == 0)
     {
@@ -549,6 +556,95 @@ static bool handle_place_reject(NetClient *nc, const uint8_t *payload, size_t pa
     return true;
 }
 
+static bool handle_budget(NetClient *nc, const uint8_t *payload, size_t payload_len)
+{
+    ProtoBudget budget;
+    if (!proto_decode_budget(payload, payload_len, &budget))
+    {
+        fail_connection(nc, "Malformed MSG_BUDGET from server", false);
+        return false;
+    }
+    nc->view.pixels_left = budget.pixels_left;
+    nc->view.pixel_budget = budget.pixel_budget;
+    nc->view.next_pixel_ms = budget.next_pixel_ms;
+    nc->view.refill_ms = budget.refill_ms;
+    return true;
+}
+
+static ProtoPlayer *find_player(NetClient *nc, uint32_t client_id)
+{
+    for (size_t i = 0; i < nc->player_count; i++)
+    {
+        if (nc->players[i].client_id == client_id)
+        {
+            return &nc->players[i];
+        }
+    }
+    return NULL;
+}
+
+static bool handle_player_joined(NetClient *nc, const uint8_t *payload, size_t payload_len)
+{
+    ProtoPlayer player;
+    if (!proto_decode_player_joined(payload, payload_len, &player))
+    {
+        fail_connection(nc, "Malformed MSG_PLAYER_JOINED from server", false);
+        return false;
+    }
+
+    ProtoPlayer *known = find_player(nc, player.client_id);
+    if (known != NULL)
+    {
+        *known = player;
+    }
+    else if (nc->player_count < PROTO_CURSOR_BATCH_MAX)
+    {
+        nc->players[nc->player_count++] = player;
+    }
+
+    NetEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = NET_EVENT_PLAYER_JOINED;
+    ev.data.player = player;
+    push_event(nc, &ev);
+    return true;
+}
+
+static bool handle_player_left(NetClient *nc, const uint8_t *payload, size_t payload_len)
+{
+    uint32_t client_id = 0;
+    if (!proto_decode_player_left(payload, payload_len, &client_id))
+    {
+        fail_connection(nc, "Malformed MSG_PLAYER_LEFT from server", false);
+        return false;
+    }
+
+    NetEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = NET_EVENT_PLAYER_LEFT;
+    ev.data.player.client_id = client_id;
+
+    ProtoPlayer *known = find_player(nc, client_id);
+    if (known != NULL)
+    {
+        ev.data.player = *known;
+        *known = nc->players[nc->player_count - 1];
+        nc->player_count--;
+    }
+    push_event(nc, &ev);
+    return true;
+}
+
+static bool handle_name_taken(NetClient *nc)
+{
+    NetEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = NET_EVENT_NAME_TAKEN;
+    push_event(nc, &ev);
+    fail_connection(nc, "That name is already playing", false);
+    return false;
+}
+
 static bool dispatch_frame(NetClient *nc, uint8_t type, const uint8_t *payload, size_t payload_len)
 {
     switch ((ProtoMsgType)type)
@@ -563,6 +659,14 @@ static bool dispatch_frame(NetClient *nc, uint8_t type, const uint8_t *payload, 
         return handle_place_ack(nc, payload, payload_len);
     case MSG_PLACE_REJECT:
         return handle_place_reject(nc, payload, payload_len);
+    case MSG_BUDGET:
+        return handle_budget(nc, payload, payload_len);
+    case MSG_PLAYER_JOINED:
+        return handle_player_joined(nc, payload, payload_len);
+    case MSG_PLAYER_LEFT:
+        return handle_player_left(nc, payload, payload_len);
+    case MSG_NAME_TAKEN:
+        return handle_name_taken(nc);
     default:
         return true;
     }
@@ -1221,12 +1325,32 @@ void net_client_disconnect(NetClient *nc)
     }
 }
 
+static void refill_budget(NetClientView *view, uint32_t dt_ms)
+{
+    while (view->next_pixel_ms > 0)
+    {
+        if (dt_ms < view->next_pixel_ms)
+        {
+            view->next_pixel_ms -= dt_ms;
+            return;
+        }
+        dt_ms -= view->next_pixel_ms;
+        if (view->pixels_left < view->pixel_budget)
+        {
+            view->pixels_left++;
+        }
+        view->next_pixel_ms = view->pixels_left < view->pixel_budget ? view->refill_ms : 0;
+    }
+}
+
 void net_client_poll(NetClient *nc, uint32_t dt_ms)
 {
     if (nc == NULL)
     {
         return;
     }
+
+    refill_budget(&nc->view, dt_ms);
 
     if (nc->view.cooldown_remaining_ms > 0)
     {
@@ -1327,6 +1451,12 @@ bool net_client_send_pixel(NetClient *nc, uint16_t x, uint16_t y, uint8_t color)
                  "Invalid color selected");
         return false;
     }
+    if (nc->view.pixel_budget > 0 && nc->view.pixels_left == 0)
+    {
+        snprintf(nc->view.status_message, sizeof(nc->view.status_message),
+                 "Out of pixels, next one in %.1f s", (double)nc->view.next_pixel_ms / 1000.0);
+        return false;
+    }
 
     ProtoPlacePixel req;
     req.x = x;
@@ -1335,12 +1465,46 @@ bool net_client_send_pixel(NetClient *nc, uint16_t x, uint16_t y, uint8_t color)
 
     uint8_t frame[PROTO_HEADER_SIZE + PROTO_PLACE_PIXEL_PAYLOAD_SIZE];
     size_t n = proto_encode_place_pixel(frame, sizeof(frame), &req);
-    if (n == 0)
+    if (n == 0 || !enqueue_tx(nc, frame, n))
     {
         return false;
     }
 
-    return enqueue_tx(nc, frame, n);
+    if (nc->view.pixel_budget > 0)
+    {
+        nc->view.pixels_left--;
+        if (nc->view.next_pixel_ms == 0)
+        {
+            nc->view.next_pixel_ms = nc->view.refill_ms;
+        }
+    }
+    return true;
+}
+
+bool net_client_set_name(NetClient *nc, const char *name)
+{
+    if (nc == NULL || !proto_name_is_valid(name))
+    {
+        return false;
+    }
+    copy_str(nc->view.player_name, sizeof(nc->view.player_name), name);
+    return true;
+}
+
+const char *net_client_player_name(const NetClient *nc, uint32_t client_id)
+{
+    if (nc == NULL)
+    {
+        return NULL;
+    }
+    for (size_t i = 0; i < nc->player_count; i++)
+    {
+        if (nc->players[i].client_id == client_id)
+        {
+            return nc->players[i].name;
+        }
+    }
+    return NULL;
 }
 
 void net_client_set_cursor(NetClient *nc, bool on_canvas, uint16_t x, uint16_t y)

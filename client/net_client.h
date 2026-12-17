@@ -30,7 +30,10 @@ typedef enum
     NET_EVENT_PLACE_ACK,
     NET_EVENT_PLACE_REJECT,
     NET_EVENT_DISCONNECTED,
-    NET_EVENT_ERROR
+    NET_EVENT_ERROR,
+    NET_EVENT_PLAYER_JOINED,
+    NET_EVENT_PLAYER_LEFT,
+    NET_EVENT_NAME_TAKEN
 } NetEventType;
 
 typedef struct
@@ -71,6 +74,7 @@ typedef struct
             uint8_t reason;
             uint32_t remaining_ms;
         } reject;
+        ProtoPlayer player;
     } data;
 } NetEvent;
 
@@ -91,6 +95,12 @@ typedef struct
     uint32_t cooldown_duration_ms;
     uint32_t cooldown_remaining_ms;
 
+    char player_name[PROTO_NAME_MAX + 1];
+    uint8_t pixels_left;
+    uint8_t pixel_budget;
+    uint32_t next_pixel_ms;
+    uint32_t refill_ms;
+
     char status_message[128];
     char last_error[128];
 } NetClientView;
@@ -105,6 +115,9 @@ bool net_client_connect(NetClient *nc, const char *host, uint16_t port);
 void net_client_disconnect(NetClient *nc);
 
 void net_client_poll(NetClient *nc, uint32_t dt_ms);
+
+bool net_client_set_name(NetClient *nc, const char *name);
+const char *net_client_player_name(const NetClient *nc, uint32_t client_id);
 
 bool net_client_send_pixel(NetClient *nc, uint16_t x, uint16_t y, uint8_t color);
 

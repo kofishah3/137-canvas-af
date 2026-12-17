@@ -14,7 +14,7 @@ typedef struct
 {
     int slot;
     uint8_t type;
-    uint8_t payload[16];
+    uint8_t payload[32];
     size_t payload_len;
 } Sent;
 
@@ -52,12 +52,18 @@ static void capture_send(void *net_ctx, int slot, const uint8_t *data, size_t le
            s->payload_len < sizeof(s->payload) ? s->payload_len : sizeof(s->payload));
 }
 
-static bool send_hello(Game *g, int slot, uint8_t version)
+static bool send_hello_as(Game *g, int slot, uint8_t version, const char *name)
 {
-    uint8_t buf[16];
-    ProtoHello h = {version};
+    uint8_t buf[PROTO_HEADER_SIZE + PROTO_HELLO_MAX_PAYLOAD_SIZE];
+    ProtoHello h = {.proto_version = version};
+    snprintf(h.name, sizeof(h.name), "%s", name);
     size_t n = proto_encode_hello(buf, sizeof(buf), &h);
     return game_on_message(g, slot, MSG_HELLO, buf + PROTO_HEADER_SIZE, n - PROTO_HEADER_SIZE, 0);
+}
+
+static bool send_hello(Game *g, int slot, uint8_t version)
+{
+    return send_hello_as(g, slot, version, "");
 }
 
 static bool send_place(Game *g, int slot, uint16_t x, uint16_t y, uint8_t color, uint64_t now)
@@ -70,8 +76,14 @@ static bool send_place(Game *g, int slot, uint16_t x, uint16_t y, uint8_t color,
 
 static uint8_t last_reject_reason(const Outbox *out)
 {
-    const Sent *s = &out->msgs[out->count - 1];
-    return s->type == MSG_PLACE_REJECT ? s->payload[0] : 0;
+    for (int i = out->count - 1; i >= 0; i--)
+    {
+        if (out->msgs[i].type == MSG_PLACE_REJECT)
+        {
+            return out->msgs[i].payload[0];
+        }
+    }
+    return 0;
 }
 
 static void test_canvas(void)
@@ -110,8 +122,10 @@ static void test_handshake(void)
     CHECK(out.count == 0);
 
     CHECK(send_hello(&g, 0, PROTO_VERSION));
-    CHECK(out.count == 2);
+    CHECK(out.count == 4);
     CHECK(out.msgs[0].type == MSG_WELCOME && out.msgs[0].slot == 0);
+    CHECK(out.msgs[2].type == MSG_BUDGET);
+    CHECK(out.msgs[3].type == MSG_PLAYER_JOINED);
     ProtoWelcome w;
     CHECK(proto_decode_welcome(out.msgs[0].payload, out.msgs[0].payload_len, &w));
     CHECK(w.client_id == 1 && w.canvas_width == 16 && w.canvas_height == 8);
@@ -162,17 +176,18 @@ static void test_placement(void)
     out.count = 0;
     CHECK(send_place(&g, 0, 15, 7, 5, 1000));
     CHECK(canvas_get(&g.canvas, 15, 7) == 5);
-    CHECK(out.count == 3);
+    CHECK(out.count == 4);
     CHECK(out.msgs[0].type == MSG_PLACE_ACK && out.msgs[0].slot == 0);
-    CHECK(out.msgs[1].type == MSG_PIXEL_UPDATE && out.msgs[1].slot == 0);
-    CHECK(out.msgs[2].type == MSG_PIXEL_UPDATE && out.msgs[2].slot == 1);
+    CHECK(out.msgs[1].type == MSG_BUDGET && out.msgs[1].slot == 0);
+    CHECK(out.msgs[2].type == MSG_PIXEL_UPDATE && out.msgs[2].slot == 0);
+    CHECK(out.msgs[3].type == MSG_PIXEL_UPDATE && out.msgs[3].slot == 1);
     ProtoPixelUpdate upd;
-    CHECK(proto_decode_pixel_update(out.msgs[1].payload, out.msgs[1].payload_len, &upd));
+    CHECK(proto_decode_pixel_update(out.msgs[2].payload, out.msgs[2].payload_len, &upd));
     CHECK(upd.x == 15 && upd.y == 7 && upd.color == 5 && upd.placed_by_client_id == 1);
 
     out.count = 0;
     CHECK(send_place(&g, 0, 0, 0, 1, 3000));
-    CHECK(out.count == 1 && last_reject_reason(&out) == REJECT_COOLDOWN);
+    CHECK(out.count == 2 && last_reject_reason(&out) == REJECT_COOLDOWN);
     ProtoPlaceReject rej;
     CHECK(proto_decode_place_reject(out.msgs[0].payload, out.msgs[0].payload_len, &rej));
     CHECK(rej.remaining_ms == 3000);
@@ -180,17 +195,17 @@ static void test_placement(void)
 
     out.count = 0;
     CHECK(send_place(&g, 1, 0, 0, 2, 3000));
-    CHECK(out.count == 3 && out.msgs[0].type == MSG_PLACE_ACK);
+    CHECK(out.count == 4 && out.msgs[0].type == MSG_PLACE_ACK);
 
     out.count = 0;
     CHECK(send_place(&g, 0, 0, 0, 1, 6000));
-    CHECK(out.count == 3 && out.msgs[0].type == MSG_PLACE_ACK);
+    CHECK(out.count == 4 && out.msgs[0].type == MSG_PLACE_ACK);
     CHECK(canvas_get(&g.canvas, 0, 0) == 1);
 
     game_on_disconnect(&g, 1);
     out.count = 0;
     CHECK(send_place(&g, 0, 2, 2, 4, 20000));
-    CHECK(out.count == 2);
+    CHECK(out.count == 3);
     CHECK(!game_on_message(&g, 1, MSG_HELLO, NULL, 0, 0));
 
     game_on_connect(&g, 1, TEST_IP);
@@ -220,7 +235,7 @@ static void test_reconnect_keeps_cooldown(void)
     join(&g, 0, TEST_IP);
     out.count = 0;
     CHECK(send_place(&g, 0, 1, 1, 2, 2000));
-    CHECK(out.count == 1 && last_reject_reason(&out) == REJECT_COOLDOWN);
+    CHECK(out.count == 2 && last_reject_reason(&out) == REJECT_COOLDOWN);
     ProtoPlaceReject rej;
     CHECK(proto_decode_place_reject(out.msgs[0].payload, out.msgs[0].payload_len, &rej));
     CHECK(rej.remaining_ms == 4000);
@@ -573,6 +588,311 @@ static void test_cursor_disappears(void)
     game_free(&g);
 }
 
+static ProtoBudget last_budget(const Outbox *out)
+{
+    ProtoBudget budget = {0};
+    for (int i = out->count - 1; i >= 0; i--)
+    {
+        if (out->msgs[i].type == MSG_BUDGET)
+        {
+            CHECK(proto_decode_budget(out->msgs[i].payload, out->msgs[i].payload_len, &budget));
+            break;
+        }
+    }
+    return budget;
+}
+
+static uint32_t last_ack_wait(const Outbox *out)
+{
+    ProtoPlaceAck ack = {0};
+    for (int i = out->count - 1; i >= 0; i--)
+    {
+        if (out->msgs[i].type == MSG_PLACE_ACK)
+        {
+            CHECK(proto_decode_place_ack(out->msgs[i].payload, out->msgs[i].payload_len, &ack));
+            break;
+        }
+    }
+    return ack.cooldown_ms;
+}
+
+static void test_budget_message(void)
+{
+    uint8_t buf[32];
+    ProtoBudget sent = {7, 10, 2500, 3000};
+    ProtoBudget got;
+    size_t len = proto_encode_budget(buf, sizeof(buf), &sent);
+    CHECK(len == PROTO_HEADER_SIZE + PROTO_BUDGET_PAYLOAD_SIZE);
+    CHECK(buf[0] == MSG_BUDGET);
+    CHECK(proto_decode_budget(buf + PROTO_HEADER_SIZE, PROTO_BUDGET_PAYLOAD_SIZE, &got));
+    CHECK(got.pixels_left == 7 && got.pixel_budget == 10);
+    CHECK(got.next_pixel_ms == 2500 && got.refill_ms == 3000);
+    CHECK(!proto_decode_budget(buf + PROTO_HEADER_SIZE, PROTO_BUDGET_PAYLOAD_SIZE - 1, &got));
+}
+
+static void test_budget_refills_one_pixel_at_a_time(void)
+{
+    Game g;
+    Outbox out = {0};
+    CHECK(game_init(&g, 16, 8, 1000, capture_send, &out));
+    game_set_pixel_budget(&g, 3);
+
+    out.count = 0;
+    join(&g, 0, TEST_IP);
+    ProtoBudget budget = last_budget(&out);
+    CHECK(budget.pixels_left == 3 && budget.pixel_budget == 3);
+    CHECK(budget.next_pixel_ms == 0 && budget.refill_ms == 1000);
+
+    out.count = 0;
+    CHECK(send_place(&g, 0, 0, 0, 1, 0));
+    CHECK(last_ack_wait(&out) == 0);
+    budget = last_budget(&out);
+    CHECK(budget.pixels_left == 2 && budget.next_pixel_ms == 1000);
+
+    CHECK(send_place(&g, 0, 1, 0, 1, 0));
+    out.count = 0;
+    CHECK(send_place(&g, 0, 2, 0, 1, 0));
+    CHECK(last_ack_wait(&out) == 1000);
+    CHECK(last_budget(&out).pixels_left == 0);
+
+    out.count = 0;
+    CHECK(send_place(&g, 0, 3, 0, 1, 500));
+    CHECK(last_reject_reason(&out) == REJECT_COOLDOWN);
+    ProtoPlaceReject rej;
+    CHECK(proto_decode_place_reject(out.msgs[0].payload, out.msgs[0].payload_len, &rej));
+    CHECK(rej.remaining_ms == 500);
+    budget = last_budget(&out);
+    CHECK(budget.pixels_left == 0 && budget.next_pixel_ms == 500);
+    CHECK(canvas_get(&g.canvas, 3, 0) == 0);
+
+    CHECK(game_pixels_left(&g, 0, 1000) == 1);
+    CHECK(game_pixels_left(&g, 0, 2000) == 2);
+    CHECK(game_pixels_left(&g, 0, 3000) == 3);
+
+    out.count = 0;
+    CHECK(send_place(&g, 0, 3, 0, 1, 1000));
+    CHECK(out.msgs[0].type == MSG_PLACE_ACK);
+    CHECK(game_pixels_left(&g, 0, 2500) == 1);
+    CHECK(game_next_pixel_ms(&g, 0, 2500) == 500);
+
+    out.count = 0;
+    CHECK(send_place(&g, 0, 4, 0, 1, 10000));
+    CHECK(last_budget(&out).pixels_left == 2);
+    game_free(&g);
+}
+
+static void test_reconnect_keeps_partial_budget(void)
+{
+    Game g;
+    Outbox out = {0};
+    CHECK(game_init(&g, 16, 8, 1000, capture_send, &out));
+    game_set_pixel_budget(&g, 3);
+
+    join(&g, 0, TEST_IP);
+    CHECK(send_place(&g, 0, 0, 0, 1, 0));
+    CHECK(send_place(&g, 0, 1, 0, 1, 0));
+    game_on_disconnect(&g, 0);
+
+    join(&g, 0, TEST_IP);
+    CHECK(game_pixels_left(&g, 0, 100) == 1);
+    game_free(&g);
+}
+
+static void test_budget_edge_cases(void)
+{
+    Game g;
+    Outbox out = {0};
+    CHECK(game_init(&g, 16, 8, 0, capture_send, &out));
+    game_set_pixel_budget(&g, 2);
+    join(&g, 0, TEST_IP);
+    for (int i = 0; i < 5; i++)
+    {
+        CHECK(send_place(&g, 0, (uint16_t)i, 0, 1, 0));
+    }
+    CHECK(game_pixels_left(&g, 0, 0) == 2);
+    game_free(&g);
+
+    CHECK(game_init(&g, 16, 8, 1000, capture_send, &out));
+    game_set_pixel_budget(&g, 0);
+    CHECK(g.pixel_budget == 1);
+    game_set_pixel_budget(&g, 3);
+    join(&g, 0, TEST_IP);
+    CHECK(send_place(&g, 0, 0, 0, 1, 0));
+    CHECK(send_place(&g, 0, 1, 0, 1, 0));
+    CHECK(send_place(&g, 0, 2, 0, 1, 0));
+    game_set_pixel_budget(&g, 1);
+    CHECK(game_pixels_left(&g, 0, 0) == 0);
+    CHECK(game_next_pixel_ms(&g, 0, 0) == 3000);
+    CHECK(game_pixels_left(&g, 0, 3000) == 1);
+    game_free(&g);
+}
+
+static void join_as(Game *g, int slot, uint32_t ip, const char *name)
+{
+    game_on_connect(g, slot, ip);
+    CHECK(send_hello_as(g, slot, PROTO_VERSION, name));
+}
+
+static int count_sent(const Outbox *out, int slot, uint8_t type)
+{
+    int count = 0;
+    for (int i = 0; i < out->count; i++)
+    {
+        if (out->msgs[i].slot == slot && out->msgs[i].type == type)
+        {
+            count++;
+        }
+    }
+    return count;
+}
+
+static void test_name_messages(void)
+{
+    uint8_t buf[64];
+    ProtoHello hello = {.proto_version = PROTO_VERSION};
+    ProtoHello got_hello;
+
+    size_t len = proto_encode_hello(buf, sizeof(buf), &hello);
+    CHECK(len == PROTO_HEADER_SIZE + PROTO_HELLO_PAYLOAD_SIZE);
+    CHECK(proto_decode_hello(buf + PROTO_HEADER_SIZE, len - PROTO_HEADER_SIZE, &got_hello));
+    CHECK(got_hello.name[0] == '\0');
+
+    snprintf(hello.name, sizeof(hello.name), "Ana Cruz");
+    len = proto_encode_hello(buf, sizeof(buf), &hello);
+    CHECK(len == PROTO_HEADER_SIZE + 2 + 8);
+    CHECK(proto_decode_hello(buf + PROTO_HEADER_SIZE, len - PROTO_HEADER_SIZE, &got_hello));
+    CHECK(strcmp(got_hello.name, "Ana Cruz") == 0);
+    CHECK(!proto_decode_hello(buf + PROTO_HEADER_SIZE, len - PROTO_HEADER_SIZE - 1, &got_hello));
+
+    CHECK(proto_name_is_valid("A"));
+    CHECK(proto_name_is_valid("sixteen chars ok"));
+    CHECK(!proto_name_is_valid(""));
+    CHECK(!proto_name_is_valid(" Ana"));
+    CHECK(!proto_name_is_valid("Ana "));
+    CHECK(!proto_name_is_valid("seventeen chars!!"));
+    CHECK(!proto_name_is_valid("tab\there"));
+
+    snprintf(hello.name, sizeof(hello.name), " Ana");
+    CHECK(proto_encode_hello(buf, sizeof(buf), &hello) == 0);
+
+    ProtoPlayer player = {.client_id = 42};
+    ProtoPlayer got_player;
+    snprintf(player.name, sizeof(player.name), "Bo");
+    len = proto_encode_player_joined(buf, sizeof(buf), &player);
+    CHECK(len == PROTO_HEADER_SIZE + 5 + 2 && buf[0] == MSG_PLAYER_JOINED);
+    CHECK(proto_decode_player_joined(buf + PROTO_HEADER_SIZE, len - PROTO_HEADER_SIZE,
+                                     &got_player));
+    CHECK(got_player.client_id == 42 && strcmp(got_player.name, "Bo") == 0);
+
+    uint32_t left_id = 0;
+    len = proto_encode_player_left(buf, sizeof(buf), 42);
+    CHECK(buf[0] == MSG_PLAYER_LEFT);
+    CHECK(proto_decode_player_left(buf + PROTO_HEADER_SIZE, len - PROTO_HEADER_SIZE, &left_id));
+    CHECK(left_id == 42);
+
+    CHECK(proto_encode_name_taken(buf, sizeof(buf)) == PROTO_HEADER_SIZE);
+    CHECK(buf[0] == MSG_NAME_TAKEN);
+}
+
+static void test_players_get_names(void)
+{
+    Game g;
+    Outbox out = {0};
+    CHECK(game_init(&g, 16, 8, 1000, capture_send, &out));
+
+    join_as(&g, 0, TEST_IP, "Ana");
+    CHECK(strcmp(g.clients[0].name, "Ana") == 0);
+
+    join(&g, 1, OTHER_IP);
+    CHECK(strcmp(g.clients[1].name, "Player 2") == 0);
+    game_free(&g);
+}
+
+static void test_taken_name_can_retry(void)
+{
+    Game g;
+    Outbox out = {0};
+    CHECK(game_init(&g, 16, 8, 1000, capture_send, &out));
+    join_as(&g, 0, TEST_IP, "Ana");
+
+    game_on_connect(&g, 1, OTHER_IP);
+    out.count = 0;
+    CHECK(send_hello_as(&g, 1, PROTO_VERSION, "aNA"));
+    CHECK(out.count == 1 && out.msgs[0].type == MSG_NAME_TAKEN && out.msgs[0].slot == 1);
+    CHECK(!g.clients[1].joined);
+
+    out.count = 0;
+    CHECK(send_hello_as(&g, 1, PROTO_VERSION, "Bea"));
+    CHECK(g.clients[1].joined);
+    CHECK(out.msgs[0].type == MSG_WELCOME);
+
+    game_on_disconnect(&g, 0);
+    join_as(&g, 2, TEST_IP, "ana");
+    CHECK(g.clients[2].joined);
+    game_free(&g);
+}
+
+static void test_everyone_learns_names(void)
+{
+    Game g;
+    Outbox out = {0};
+    CHECK(game_init(&g, 16, 8, 1000, capture_send, &out));
+    join_as(&g, 0, TEST_IP, "Ana");
+
+    out.count = 0;
+    join_as(&g, 1, OTHER_IP, "Bea");
+    CHECK(count_sent(&out, 1, MSG_PLAYER_JOINED) == 2);
+    CHECK(count_sent(&out, 0, MSG_PLAYER_JOINED) == 1);
+    ProtoPlayer first;
+    for (int i = 0; i < out.count; i++)
+    {
+        if (out.msgs[i].slot == 1 && out.msgs[i].type == MSG_PLAYER_JOINED)
+        {
+            CHECK(proto_decode_player_joined(out.msgs[i].payload, out.msgs[i].payload_len,
+                                             &first));
+            break;
+        }
+    }
+    CHECK(first.client_id == g.clients[0].id && strcmp(first.name, "Ana") == 0);
+
+    out.count = 0;
+    uint32_t bea_id = g.clients[1].id;
+    game_on_disconnect(&g, 1);
+    CHECK(out.count == 1 && out.msgs[0].type == MSG_PLAYER_LEFT && out.msgs[0].slot == 0);
+    uint32_t left_id = 0;
+    CHECK(proto_decode_player_left(out.msgs[0].payload, out.msgs[0].payload_len, &left_id));
+    CHECK(left_id == bea_id);
+
+    out.count = 0;
+    game_on_connect(&g, 1, OTHER_IP);
+    game_on_disconnect(&g, 1);
+    CHECK(out.count == 0);
+    game_free(&g);
+}
+
+static void test_budget_follows_the_name(void)
+{
+    Game g;
+    Outbox out = {0};
+    CHECK(game_init(&g, 16, 8, 1000, capture_send, &out));
+    game_set_pixel_budget(&g, 3);
+
+    join_as(&g, 0, TEST_IP, "Ana");
+    CHECK(send_place(&g, 0, 0, 0, 1, 0));
+    CHECK(send_place(&g, 0, 1, 0, 1, 0));
+    game_on_disconnect(&g, 0);
+
+    join_as(&g, 0, TEST_IP, "Bea");
+    CHECK(game_pixels_left(&g, 0, 100) == 3);
+
+    join_as(&g, 1, OTHER_IP, "ANA");
+    CHECK(game_pixels_left(&g, 1, 100) == 1);
+
+    join(&g, 2, TEST_IP);
+    CHECK(game_pixels_left(&g, 2, 100) == 3);
+    game_free(&g);
+}
+
 int main(void)
 {
     test_canvas();
@@ -593,6 +913,15 @@ int main(void)
     test_cursor_moves();
     test_cursor_rejects_bad_updates();
     test_cursor_disappears();
+    test_budget_message();
+    test_budget_refills_one_pixel_at_a_time();
+    test_reconnect_keeps_partial_budget();
+    test_budget_edge_cases();
+    test_name_messages();
+    test_players_get_names();
+    test_taken_name_can_retry();
+    test_everyone_learns_names();
+    test_budget_follows_the_name();
 
     if (failures == 0)
     {

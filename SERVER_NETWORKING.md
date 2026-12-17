@@ -10,7 +10,7 @@ This document describes how the **server networking** module works: the sockets 
 | :---------------------- | :------------------------------------------------------------------------------------------------ |
 | `server/net_server.h`   | Public API: create, poll, destroy.                                                                |
 | `server/net_server.c`   | TCP listener, `select()` loop, per-client buffers, framing, disconnects, UDP discovery replies.   |
-| `server/main.c`         | Reads `-c cooldown_ms` and `-f canvas_file`, loads the saved canvas, calls `net_server_poll()` until Ctrl+C, saves the canvas every 5 s and on exit. |
+| `server/main.c`         | Reads `-c cooldown_ms`, `-p pixel_budget` and `-f canvas_file`, loads the saved canvas, calls `net_server_poll()` until Ctrl+C, saves the canvas every 5 s and on exit. |
 | `server/game.c`         | Canvas, cooldowns, validation and broadcasts (Canvas State & Server Logic). Has no sockets.       |
 
 `net_server.c` owns the sockets and `game.c` owns the rules. They meet in two places:
@@ -64,7 +64,8 @@ client                         server
 
 - **Accept:** the first free slot is used (up to `MAX_CLIENTS = 64`). A 65th client is closed right away. `TCP_NODELAY` is turned on so small pixel messages are sent immediately instead of being batched (Nagle's algorithm).
 - **Disconnect:** `recv()` returning `0` (clean close) or an error (reset, lost connection) marks the client for dropping. It is closed at the end of the pass and its slot is free for the next player.
-- **Cooldown survives reconnecting:** when a client leaves, `game.c` remembers its cooldown under its IP address. A client that connects from that IP before the cooldown ends gets the time that is left, so quitting and rejoining doesn't skip the wait. Clients on the same machine that stay connected still have their own cooldowns.
+- **Budget survives reconnecting:** when a player leaves, `game.c` remembers their pixel budget under their name (capitals ignored). Joining again with the same name gets the same budget back, so quitting and rejoining doesn't skip the wait, and a new name on the same laptop starts with a full budget. Clients that send no name are remembered by IP address instead.
+- **Names:** two players can't use the same name at once; the second gets `MSG_NAME_TAKEN` and can try another. Everyone is told when a player joins or leaves (`MSG_PLAYER_JOINED` / `MSG_PLAYER_LEFT`).
 
 ---
 
@@ -116,6 +117,7 @@ Cursors use UDP because losing one position doesn't matter: the next one replace
 make server
 ./bin/server            # 5000 ms cooldown
 ./bin/server -c 2000    # 2000 ms cooldown
+./bin/server -p 10      # up to 10 pixels at once, one back every cooldown
 ./bin/server -f my.bin  # save the canvas to my.bin instead of canvas.bin
 ```
 
