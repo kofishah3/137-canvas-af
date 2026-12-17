@@ -36,6 +36,46 @@ static void send_reject(Game *g, int slot, uint8_t reason, uint32_t remaining_ms
     send_to(g, slot, buf, proto_encode_place_reject(buf, sizeof(buf), &rej));
 }
 
+static IpCooldown *ip_cooldown_entry(Game *g, uint32_t ip)
+{
+    IpCooldown *soonest = &g->ip_cooldowns[0];
+    for (int i = 0; i < MAX_CLIENTS; i++)
+    {
+        IpCooldown *entry = &g->ip_cooldowns[i];
+        if (entry->ip == ip)
+        {
+            return entry;
+        }
+        if (entry->next_place_ms < soonest->next_place_ms)
+        {
+            soonest = entry;
+        }
+    }
+    return soonest;
+}
+
+static void remember_cooldown(Game *g, uint32_t ip, uint64_t next_place_ms)
+{
+    IpCooldown *entry = ip_cooldown_entry(g, ip);
+    if (next_place_ms > entry->next_place_ms)
+    {
+        entry->ip = ip;
+        entry->next_place_ms = next_place_ms;
+    }
+}
+
+static uint64_t remembered_cooldown(const Game *g, uint32_t ip)
+{
+    for (int i = 0; i < MAX_CLIENTS; i++)
+    {
+        if (g->ip_cooldowns[i].ip == ip)
+        {
+            return g->ip_cooldowns[i].next_place_ms;
+        }
+    }
+    return 0;
+}
+
 static uint32_t assign_client_id(Game *g)
 {
     if (g->next_client_id == 0)
@@ -169,14 +209,17 @@ void game_free(Game *g)
     memset(g, 0, sizeof(*g));
 }
 
-void game_on_connect(Game *g, int slot)
+void game_on_connect(Game *g, int slot, uint32_t ip)
 {
     if (g == NULL || !valid_slot(slot))
     {
         return;
     }
-    memset(&g->clients[slot], 0, sizeof(g->clients[slot]));
-    g->clients[slot].in_use = true;
+    ClientState *cl = &g->clients[slot];
+    memset(cl, 0, sizeof(*cl));
+    cl->in_use = true;
+    cl->ip = ip;
+    cl->next_place_ms = remembered_cooldown(g, ip);
 }
 
 void game_on_disconnect(Game *g, int slot)
@@ -185,7 +228,12 @@ void game_on_disconnect(Game *g, int slot)
     {
         return;
     }
-    memset(&g->clients[slot], 0, sizeof(g->clients[slot]));
+    ClientState *cl = &g->clients[slot];
+    if (cl->in_use)
+    {
+        remember_cooldown(g, cl->ip, cl->next_place_ms);
+    }
+    memset(cl, 0, sizeof(*cl));
 }
 
 bool game_on_message(Game *g, int slot, uint8_t type,

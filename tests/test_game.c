@@ -6,6 +6,8 @@
 #include "../server/game.h"
 
 #define MAX_SENT 32
+#define TEST_IP 0x0100007Fu
+#define OTHER_IP 0x0201A8C0u
 
 typedef struct
 {
@@ -101,7 +103,7 @@ static void test_handshake(void)
     Game g;
     Outbox out = {0};
     CHECK(game_init(&g, 16, 8, 5000, capture_send, &out));
-    game_on_connect(&g, 0);
+    game_on_connect(&g, 0, TEST_IP);
 
     CHECK(!send_hello(&g, 0, PROTO_VERSION + 1));
     CHECK(out.count == 0);
@@ -118,7 +120,7 @@ static void test_handshake(void)
 
     CHECK(!send_hello(&g, 0, PROTO_VERSION));
 
-    game_on_connect(&g, 1);
+    game_on_connect(&g, 1, TEST_IP);
     out.count = 0;
     CHECK(send_hello(&g, 1, PROTO_VERSION));
     CHECK(proto_decode_welcome(out.msgs[0].payload, out.msgs[0].payload_len, &w));
@@ -136,9 +138,9 @@ static void test_placement(void)
     Game g;
     Outbox out = {0};
     CHECK(game_init(&g, 16, 8, 5000, capture_send, &out));
-    game_on_connect(&g, 0);
-    game_on_connect(&g, 1);
-    game_on_connect(&g, 2);
+    game_on_connect(&g, 0, TEST_IP);
+    game_on_connect(&g, 1, TEST_IP);
+    game_on_connect(&g, 2, TEST_IP);
 
     CHECK(send_place(&g, 0, 1, 1, 3, 0));
     CHECK(last_reject_reason(&out) == REJECT_PROTOCOL_ERROR);
@@ -190,11 +192,138 @@ static void test_placement(void)
     CHECK(out.count == 2);
     CHECK(!game_on_message(&g, 1, MSG_HELLO, NULL, 0, 0));
 
-    game_on_connect(&g, 1);
+    game_on_connect(&g, 1, TEST_IP);
     send_hello(&g, 1, PROTO_VERSION);
     out.count = 0;
     CHECK(send_place(&g, 1, 3, 3, 4, 20000));
     CHECK(out.msgs[0].type == MSG_PLACE_ACK);
+    game_free(&g);
+}
+
+static void join(Game *g, int slot, uint32_t ip)
+{
+    game_on_connect(g, slot, ip);
+    send_hello(g, slot, PROTO_VERSION);
+}
+
+static void test_reconnect_keeps_cooldown(void)
+{
+    Game g;
+    Outbox out = {0};
+    CHECK(game_init(&g, 16, 8, 5000, capture_send, &out));
+
+    join(&g, 0, TEST_IP);
+    CHECK(send_place(&g, 0, 0, 0, 1, 1000));
+    game_on_disconnect(&g, 0);
+
+    join(&g, 0, TEST_IP);
+    out.count = 0;
+    CHECK(send_place(&g, 0, 1, 1, 2, 2000));
+    CHECK(out.count == 1 && last_reject_reason(&out) == REJECT_COOLDOWN);
+    ProtoPlaceReject rej;
+    CHECK(proto_decode_place_reject(out.msgs[0].payload, out.msgs[0].payload_len, &rej));
+    CHECK(rej.remaining_ms == 4000);
+    CHECK(canvas_get(&g.canvas, 1, 1) == 0);
+
+    join(&g, 1, TEST_IP);
+    out.count = 0;
+    CHECK(send_place(&g, 1, 1, 1, 2, 2000));
+    CHECK(last_reject_reason(&out) == REJECT_COOLDOWN);
+
+    out.count = 0;
+    CHECK(send_place(&g, 0, 1, 1, 2, 6000));
+    CHECK(out.msgs[0].type == MSG_PLACE_ACK);
+    game_free(&g);
+}
+
+static void test_reconnect_after_cooldown_ends(void)
+{
+    Game g;
+    Outbox out = {0};
+    CHECK(game_init(&g, 16, 8, 5000, capture_send, &out));
+
+    join(&g, 0, TEST_IP);
+    CHECK(send_place(&g, 0, 0, 0, 1, 1000));
+    game_on_disconnect(&g, 0);
+
+    join(&g, 0, TEST_IP);
+    out.count = 0;
+    CHECK(send_place(&g, 0, 1, 1, 2, 7000));
+    CHECK(out.msgs[0].type == MSG_PLACE_ACK);
+    game_free(&g);
+}
+
+static void test_cooldown_is_per_ip(void)
+{
+    Game g;
+    Outbox out = {0};
+    CHECK(game_init(&g, 16, 8, 5000, capture_send, &out));
+
+    join(&g, 0, TEST_IP);
+    CHECK(send_place(&g, 0, 0, 0, 1, 1000));
+    game_on_disconnect(&g, 0);
+
+    join(&g, 0, OTHER_IP);
+    out.count = 0;
+    CHECK(send_place(&g, 0, 1, 1, 2, 2000));
+    CHECK(out.msgs[0].type == MSG_PLACE_ACK);
+    game_free(&g);
+}
+
+static void test_clients_on_one_ip_have_separate_cooldowns(void)
+{
+    Game g;
+    Outbox out = {0};
+    CHECK(game_init(&g, 16, 8, 5000, capture_send, &out));
+
+    join(&g, 0, TEST_IP);
+    join(&g, 1, TEST_IP);
+    CHECK(send_place(&g, 0, 0, 0, 1, 1000));
+    out.count = 0;
+    CHECK(send_place(&g, 1, 1, 1, 2, 1000));
+    CHECK(out.msgs[0].type == MSG_PLACE_ACK);
+    game_free(&g);
+}
+
+static void test_leaving_without_placing_sets_no_cooldown(void)
+{
+    Game g;
+    Outbox out = {0};
+    CHECK(game_init(&g, 16, 8, 5000, capture_send, &out));
+
+    join(&g, 0, TEST_IP);
+    game_on_disconnect(&g, 0);
+
+    join(&g, 0, TEST_IP);
+    out.count = 0;
+    CHECK(send_place(&g, 0, 0, 0, 1, 0));
+    CHECK(out.msgs[0].type == MSG_PLACE_ACK);
+    game_free(&g);
+}
+
+static void test_full_cooldown_memory_forgets_soonest(void)
+{
+    Game g;
+    Outbox out = {0};
+    CHECK(game_init(&g, 16, 8, 5000, capture_send, &out));
+
+    for (uint32_t ip = 1; ip <= MAX_CLIENTS + 1; ip++)
+    {
+        out.count = 0;
+        join(&g, 0, ip);
+        CHECK(send_place(&g, 0, 0, 0, 1, ip));
+        game_on_disconnect(&g, 0);
+    }
+
+    join(&g, 0, 1);
+    out.count = 0;
+    CHECK(send_place(&g, 0, 0, 0, 1, 100));
+    CHECK(out.msgs[0].type == MSG_PLACE_ACK);
+
+    join(&g, 1, MAX_CLIENTS + 1);
+    out.count = 0;
+    CHECK(send_place(&g, 1, 0, 0, 1, 100));
+    CHECK(last_reject_reason(&out) == REJECT_COOLDOWN);
     game_free(&g);
 }
 
@@ -204,6 +333,12 @@ int main(void)
     test_init_limits();
     test_handshake();
     test_placement();
+    test_reconnect_keeps_cooldown();
+    test_reconnect_after_cooldown_ends();
+    test_cooldown_is_per_ip();
+    test_clients_on_one_ip_have_separate_cooldowns();
+    test_leaving_without_placing_sets_no_cooldown();
+    test_full_cooldown_memory_forgets_soonest();
 
     if (failures == 0)
     {
