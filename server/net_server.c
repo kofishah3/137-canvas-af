@@ -319,7 +319,7 @@ static void accept_clients(NetServer *ns)
         NetConn *c = &ns->conns[slot];
         c->sock = cs;
         snprintf(c->addr, sizeof(c->addr), "%s", who);
-        game_on_connect(&ns->game, slot);
+        game_on_connect(&ns->game, slot, addr.sin_addr.s_addr);
         log_msg("%s connected (%d online)", who, online_count(ns));
     }
 }

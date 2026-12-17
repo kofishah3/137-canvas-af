@@ -19,13 +19,21 @@ typedef struct
     bool in_use;
     bool joined;
     uint32_t id;
+    uint32_t ip;
     uint64_t next_place_ms;
 } ClientState;
 
 typedef struct
 {
+    uint32_t ip;
+    uint64_t next_place_ms;
+} IpCooldown;
+
+typedef struct
+{
     Canvas canvas;
     ClientState clients[MAX_CLIENTS];
+    IpCooldown ip_cooldowns[MAX_CLIENTS];
     uint32_t next_client_id;
     uint32_t cooldown_ms;
     uint8_t palette_size;
@@ -38,7 +46,7 @@ typedef struct
 bool game_init(Game *g, uint16_t width, uint16_t height, uint32_t cooldown_ms,
                SendFn send, void *net_ctx);
 void game_free(Game *g);
-void game_on_connect(Game *g, int slot);
+void game_on_connect(Game *g, int slot, uint32_t ip);
 void game_on_disconnect(Game *g, int slot);
 bool game_on_message(Game *g, int slot, uint8_t type,
                      const uint8_t *payload, size_t payload_len, uint64_t now_ms);

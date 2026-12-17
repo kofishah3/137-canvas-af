@@ -64,6 +64,7 @@ client                         server
 
 - **Accept:** the first free slot is used (up to `MAX_CLIENTS = 64`). A 65th client is closed right away. `TCP_NODELAY` is turned on so small pixel messages are sent immediately instead of being batched (Nagle's algorithm).
 - **Disconnect:** `recv()` returning `0` (clean close) or an error (reset, lost connection) marks the client for dropping. It is closed at the end of the pass and its slot is free for the next player.
+- **Cooldown survives reconnecting:** when a client leaves, `game.c` remembers its cooldown under its IP address. A client that connects from that IP before the cooldown ends gets the time that is left, so quitting and rejoining doesn't skip the wait. Clients on the same machine that stay connected still have their own cooldowns.
 
 ---
 
