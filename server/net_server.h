@@ -14,5 +14,6 @@ void net_server_destroy(NetServer *ns);
 bool net_server_poll(NetServer *ns, uint32_t timeout_ms);
 CanvasLoadResult net_server_load_canvas(NetServer *ns, const char *path);
 bool net_server_save_canvas(NetServer *ns, const char *path);
+bool net_server_set_admin_pin(NetServer *ns, const char *pin);
 
 #endif

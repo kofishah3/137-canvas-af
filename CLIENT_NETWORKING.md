@@ -67,6 +67,20 @@ A player's pixel budget is remembered under their name (capitals don't matter), 
 |  `2`   |  2   | `y`     | `uint16_t` (BE) | Pixel Y coordinate (`0 .. height - 1`)        |
 |  `4`   |  1   | `color` | `uint8_t`       | Palette color index (`0 .. palette_size - 1`) |
 
+#### `MSG_ADMIN` (`0x03`) — 7 + PIN length payload
+
+Admin settings, only for whoever knows the PIN the server was started with (`-a`). Every request carries the PIN. Only joined clients can send it; the server replies with `MSG_ADMIN_RESULT`.
+
+| Offset | Size | Field          | Type            | Description                                                   |
+| :----: | :--: | :------------- | :-------------- | :------------------------------------------------------------ |
+|  `0`   |  1   | `action`       | `uint8_t`       | `0` check the PIN, `1` set the rules, `2` clear the canvas    |
+|  `1`   |  1   | `pixel_budget` | `uint8_t`       | New budget for action `1` (`1 .. 255`), ignored otherwise     |
+|  `2`   |  4   | `refill_ms`    | `uint32_t` (BE) | New refill time for action `1` (`0 .. 600000`), ignored otherwise |
+|  `6`   |  1   | `pin_len`      | `uint8_t`       | PIN length (`4 .. 8`)                                         |
+|  `7`   | len  | `pin`          | ASCII digits    | The PIN, no terminator                                        |
+
+`proto_pin_is_valid()` checks a PIN. After 5 wrong PINs in a row on one connection the server disconnects that client.
+
 ### Messages Expected from the Server (`Server -> Client`)
 
 #### `MSG_WELCOME` (`0x81`) — 13-byte payload
@@ -137,6 +151,17 @@ Each player has a **pixel budget**: up to `pixel_budget` pixels at once, and one
 |  `1`   |  1   | `pixel_budget`  | `uint8_t`       | Most pixels a client can hold                       |
 |  `2`   |  4   | `next_pixel_ms` | `uint32_t` (BE) | ms until one more pixel comes back (`0` if full)    |
 |  `6`   |  4   | `refill_ms`     | `uint32_t` (BE) | ms for one pixel to come back                       |
+
+#### `MSG_ADMIN_RESULT` (`0x8A`) — 2-byte payload
+
+Sent only to the client that sent `MSG_ADMIN`.
+
+| Offset | Size | Field    | Type      | Description                                                                      |
+| :----: | :--: | :------- | :-------- | :------------------------------------------------------------------------------- |
+|  `0`   |  1   | `action` | `uint8_t` | The action this answers                                                          |
+|  `1`   |  1   | `result` | `uint8_t` | `0` done, `1` wrong PIN, `2` admin is off (no `-a`), `3` rules out of range      |
+
+When the rules change, every player gets a full budget under the new rules through `MSG_BUDGET`. When the canvas is cleared, every player gets a new `MSG_CANVAS_SNAPSHOT`.
 
 > **Server can reuse:** `common/protocol.h` and `common/protocol.c` provide `proto_encode_*` and `proto_decode_*` helpers for all messages above (`Makefile` compiles `common/*.c` into `bin/server` automatically).
 
@@ -215,6 +240,7 @@ Every player sees everyone's mouse position on the canvas. Positions are in **ca
 - `bool net_client_send_pixel(NetClient *nc, uint16_t x, uint16_t y, uint8_t color)` — queues a pixel placement request.
 - `void net_client_set_cursor(NetClient *nc, bool on_canvas, uint16_t x, uint16_t y)` — call **once per frame** with the mouse position in canvas pixels (`on_canvas = false` when the mouse is off the canvas). `net_client` decides when to send it: right after `WELCOME`, on movement at most every 50 ms, at least once a second, and once hidden when the mouse leaves the canvas.
 - `bool net_client_set_name(NetClient *nc, const char *name)` — sets the name sent in `MSG_HELLO`; call it before `net_client_discover()`. Returns `false` if `proto_name_is_valid()` rejects it. `NET_EVENT_NAME_TAKEN` means someone with that name is already playing: pick another name and discover again.
+- `bool net_client_send_admin(NetClient *nc, const ProtoAdmin *request)` — sends `MSG_ADMIN` while connected. The answer comes back as `NET_EVENT_ADMIN_RESULT` with `data.admin`.
 - `const char *net_client_player_name(const NetClient *nc, uint32_t client_id)` — the name of a player who is online, or `NULL`. Use it for cursor labels and the activity feed.
 - `size_t net_client_get_cursors(const NetClient *nc, ProtoCursor *out, size_t out_cap)` — copies everyone else's cursors from the latest `CURSOR_BATCH` (your own is left out) and returns how many. `PROTO_CURSOR_BATCH_MAX` is enough room. Empty while disconnected.
 - `const NetClientView *net_client_get_view(const NetClient *nc)` — read-only struct containing:
@@ -225,7 +251,7 @@ Every player sees everyone's mouse position on the canvas. Positions are in **ca
   - `status_message`, `last_error`
 - `void net_client_clear_dirty(NetClient *nc)` — call after re-rendering/uploading the canvas texture.
 - `bool net_client_get_pixel(const NetClient *nc, uint16_t x, uint16_t y, uint8_t *out_color)` — bounds-checked pixel read.
-- `bool net_client_pop_event(NetClient *nc, NetEvent *out_event)` — optional discrete event queue (`NET_EVENT_SERVER_FOUND`, `CONNECTED`, `SNAPSHOT_RECEIVED`, `PIXEL_UPDATE`, `PLACE_ACK`, `PLACE_REJECT`, `DISCONNECTED`, `ERROR`, `PLAYER_JOINED`, `PLAYER_LEFT`, `NAME_TAKEN`). `PLAYER_JOINED` and `PLAYER_LEFT` carry `data.player` (ID and name).
+- `bool net_client_pop_event(NetClient *nc, NetEvent *out_event)` — optional discrete event queue (`NET_EVENT_SERVER_FOUND`, `CONNECTED`, `SNAPSHOT_RECEIVED`, `PIXEL_UPDATE`, `PLACE_ACK`, `PLACE_REJECT`, `DISCONNECTED`, `ERROR`, `PLAYER_JOINED`, `PLAYER_LEFT`, `NAME_TAKEN`, `ADMIN_RESULT`). `PLAYER_JOINED` and `PLAYER_LEFT` carry `data.player` (ID and name). `SNAPSHOT_RECEIVED` also arrives mid-game when an admin clears the canvas.
 - The view also has `player_name`, and the pixel budget: `pixels_left`, `pixel_budget`, `next_pixel_ms` and `refill_ms`, counted down every poll. `pixel_budget` is `0` until the first `MSG_BUDGET` arrives.
 
 ### Default Palette (`PROTO_DEFAULT_PALETTE`)

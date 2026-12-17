@@ -94,6 +94,27 @@ bool proto_name_is_valid(const char *name)
     return true;
 }
 
+bool proto_pin_is_valid(const char *pin)
+{
+    if (pin == NULL)
+    {
+        return false;
+    }
+    size_t len = strlen(pin);
+    if (len < PROTO_PIN_MIN || len > PROTO_PIN_MAX)
+    {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++)
+    {
+        if (pin[i] < '0' || pin[i] > '9')
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 static size_t write_name(uint8_t *dst, const char *name)
 {
     size_t len = strlen(name);
@@ -442,6 +463,74 @@ size_t proto_encode_name_taken(uint8_t *dst, size_t dst_cap)
         return 0;
     }
     return PROTO_HEADER_SIZE;
+}
+
+size_t proto_encode_admin(uint8_t *dst, size_t dst_cap, const ProtoAdmin *msg)
+{
+    if (dst == NULL || msg == NULL || !proto_pin_is_valid(msg->pin) ||
+        msg->action > ADMIN_CLEAR_CANVAS)
+    {
+        return 0;
+    }
+    size_t pin_len = strlen(msg->pin);
+    size_t payload_len = 7 + pin_len;
+    const size_t total = PROTO_HEADER_SIZE + payload_len;
+    if (dst_cap < total ||
+        !proto_encode_header(dst, dst_cap, (uint8_t)MSG_ADMIN, (uint32_t)payload_len))
+    {
+        return 0;
+    }
+    uint8_t *payload = dst + PROTO_HEADER_SIZE;
+    payload[0] = msg->action;
+    payload[1] = msg->pixel_budget;
+    proto_write_u32(payload + 2, msg->refill_ms);
+    payload[6] = (uint8_t)pin_len;
+    memcpy(payload + 7, msg->pin, pin_len);
+    return total;
+}
+
+bool proto_decode_admin(const uint8_t *payload, size_t payload_len, ProtoAdmin *out)
+{
+    if (payload == NULL || out == NULL || payload_len < 7)
+    {
+        return false;
+    }
+    size_t pin_len = payload[6];
+    if (pin_len > PROTO_PIN_MAX || payload_len != 7 + pin_len || payload[0] > ADMIN_CLEAR_CANVAS)
+    {
+        return false;
+    }
+    out->action = payload[0];
+    out->pixel_budget = payload[1];
+    out->refill_ms = proto_read_u32(payload + 2);
+    memcpy(out->pin, payload + 7, pin_len);
+    out->pin[pin_len] = '\0';
+    return proto_pin_is_valid(out->pin);
+}
+
+size_t proto_encode_admin_result(uint8_t *dst, size_t dst_cap, const ProtoAdminReply *msg)
+{
+    const size_t total = PROTO_HEADER_SIZE + PROTO_ADMIN_RESULT_PAYLOAD_SIZE;
+    if (dst == NULL || msg == NULL || dst_cap < total ||
+        !proto_encode_header(dst, dst_cap, (uint8_t)MSG_ADMIN_RESULT,
+                             PROTO_ADMIN_RESULT_PAYLOAD_SIZE))
+    {
+        return 0;
+    }
+    dst[PROTO_HEADER_SIZE] = msg->action;
+    dst[PROTO_HEADER_SIZE + 1] = msg->result;
+    return total;
+}
+
+bool proto_decode_admin_result(const uint8_t *payload, size_t payload_len, ProtoAdminReply *out)
+{
+    if (payload == NULL || out == NULL || payload_len != PROTO_ADMIN_RESULT_PAYLOAD_SIZE)
+    {
+        return false;
+    }
+    out->action = payload[0];
+    out->result = payload[1];
+    return true;
 }
 
 bool proto_decode_budget(const uint8_t *payload, size_t payload_len, ProtoBudget *out)

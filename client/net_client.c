@@ -645,6 +645,20 @@ static bool handle_name_taken(NetClient *nc)
     return false;
 }
 
+static bool handle_admin_result(NetClient *nc, const uint8_t *payload, size_t payload_len)
+{
+    NetEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    if (!proto_decode_admin_result(payload, payload_len, &ev.data.admin))
+    {
+        fail_connection(nc, "Malformed MSG_ADMIN_RESULT from server", false);
+        return false;
+    }
+    ev.type = NET_EVENT_ADMIN_RESULT;
+    push_event(nc, &ev);
+    return true;
+}
+
 static bool dispatch_frame(NetClient *nc, uint8_t type, const uint8_t *payload, size_t payload_len)
 {
     switch ((ProtoMsgType)type)
@@ -667,6 +681,8 @@ static bool dispatch_frame(NetClient *nc, uint8_t type, const uint8_t *payload, 
         return handle_player_left(nc, payload, payload_len);
     case MSG_NAME_TAKEN:
         return handle_name_taken(nc);
+    case MSG_ADMIN_RESULT:
+        return handle_admin_result(nc, payload, payload_len);
     default:
         return true;
     }
@@ -1479,6 +1495,17 @@ bool net_client_send_pixel(NetClient *nc, uint16_t x, uint16_t y, uint8_t color)
         }
     }
     return true;
+}
+
+bool net_client_send_admin(NetClient *nc, const ProtoAdmin *request)
+{
+    if (nc == NULL || nc->view.state != NET_STATE_CONNECTED)
+    {
+        return false;
+    }
+    uint8_t frame[PROTO_HEADER_SIZE + PROTO_ADMIN_MAX_PAYLOAD_SIZE];
+    size_t n = proto_encode_admin(frame, sizeof(frame), request);
+    return n > 0 && enqueue_tx(nc, frame, n);
 }
 
 bool net_client_set_name(NetClient *nc, const char *name)

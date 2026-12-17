@@ -24,6 +24,7 @@ typedef struct
     uint32_t cooldown_ms;
     uint8_t pixel_budget;
     const char *canvas_file;
+    const char *admin_pin;
 } ServerOptions;
 
 static bool parse_number(const char *text, unsigned long min, unsigned long max,
@@ -62,6 +63,10 @@ static bool parse_args(int argc, char **argv, ServerOptions *options)
         else if (strcmp(flag, "-f") == 0)
         {
             options->canvas_file = value;
+        }
+        else if (strcmp(flag, "-a") == 0 && proto_pin_is_valid(value))
+        {
+            options->admin_pin = value;
         }
         else
         {
@@ -107,8 +112,10 @@ int main(int argc, char **argv)
 
     if (!parse_args(argc, argv, &options))
     {
-        fprintf(stderr, "usage: %s [-c cooldown_ms] [-p pixel_budget] [-f canvas_file]\n",
-                argv[0]);
+        fprintf(stderr,
+                "usage: %s [-c cooldown_ms] [-p pixel_budget] [-f canvas_file] [-a admin_pin]\n"
+                "admin_pin is %u to %u digits\n",
+                argv[0], (unsigned)PROTO_PIN_MIN, (unsigned)PROTO_PIN_MAX);
         return 2;
     }
     const char *canvas_file = options.canvas_file;
@@ -122,6 +129,11 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    if (options.admin_pin != NULL)
+    {
+        net_server_set_admin_pin(ns, options.admin_pin);
+    }
+
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     printf("canvas server: %ux%u canvas, %u pixel(s), one back every %u ms, TCP %u, "
@@ -130,6 +142,9 @@ int main(int argc, char **argv)
            (unsigned)options.pixel_budget, (unsigned)options.cooldown_ms,
            (unsigned)PROTO_DEFAULT_TCP_PORT, (unsigned)PROTO_DEFAULT_DISCOVERY_PORT);
     load_canvas(ns, canvas_file);
+    printf(options.admin_pin != NULL
+               ? "admin settings: on, open them with Ctrl+Shift+A in the client\n"
+               : "admin settings: off, start with -a PIN to turn them on\n");
     printf("press Ctrl+C to stop\n");
     fflush(stdout);
 

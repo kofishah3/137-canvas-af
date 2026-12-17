@@ -61,6 +61,11 @@ size_t canvas_pixel_count(const Canvas *c)
     return (size_t)c->width * (size_t)c->height;
 }
 
+void canvas_clear(Canvas *c)
+{
+    memset(c->pixels, 0, canvas_pixel_count(c));
+}
+
 static void write_header(uint8_t *header, uint16_t width, uint16_t height)
 {
     memcpy(header, CANVAS_FILE_MAGIC, 4);

@@ -10,7 +10,7 @@ This document describes how the **server networking** module works: the sockets 
 | :---------------------- | :------------------------------------------------------------------------------------------------ |
 | `server/net_server.h`   | Public API: create, poll, destroy.                                                                |
 | `server/net_server.c`   | TCP listener, `select()` loop, per-client buffers, framing, disconnects, UDP discovery replies.   |
-| `server/main.c`         | Reads `-c cooldown_ms`, `-p pixel_budget` and `-f canvas_file`, loads the saved canvas, calls `net_server_poll()` until Ctrl+C, saves the canvas every 5 s and on exit. |
+| `server/main.c`         | Reads `-c cooldown_ms`, `-p pixel_budget`, `-f canvas_file` and `-a admin_pin`, loads the saved canvas, calls `net_server_poll()` until Ctrl+C, saves the canvas every 5 s and on exit. |
 | `server/game.c`         | Canvas, cooldowns, validation and broadcasts (Canvas State & Server Logic). Has no sockets.       |
 
 `net_server.c` owns the sockets and `game.c` owns the rules. They meet in two places:
@@ -66,6 +66,7 @@ client                         server
 - **Disconnect:** `recv()` returning `0` (clean close) or an error (reset, lost connection) marks the client for dropping. It is closed at the end of the pass and its slot is free for the next player.
 - **Budget survives reconnecting:** when a player leaves, `game.c` remembers their pixel budget under their name (capitals ignored). Joining again with the same name gets the same budget back, so quitting and rejoining doesn't skip the wait, and a new name on the same laptop starts with a full budget. Clients that send no name are remembered by IP address instead.
 - **Names:** two players can't use the same name at once; the second gets `MSG_NAME_TAKEN` and can try another. Everyone is told when a player joins or leaves (`MSG_PLAYER_JOINED` / `MSG_PLAYER_LEFT`).
+- **Admin settings:** with `-a PIN`, a client that sends the right PIN in `MSG_ADMIN` can change the pixel budget and refill time, or clear the canvas, while the server runs. New rules give everyone a full budget and forget remembered budgets. A cleared canvas is sent to everyone and saved at the next save. Without `-a` every admin request is answered "off". Five wrong PINs in a row disconnect that client; a right PIN resets the count.
 
 ---
 
@@ -119,6 +120,7 @@ make server
 ./bin/server -c 2000    # 2000 ms cooldown
 ./bin/server -p 10      # up to 10 pixels at once, one back every cooldown
 ./bin/server -f my.bin  # save the canvas to my.bin instead of canvas.bin
+./bin/server -a 2468    # turn on the admin settings with PIN 2468 (4 to 8 digits)
 ```
 
 The canvas is saved to `canvas.bin` (8-byte header `CNVS` + width + height, then one byte per pixel). It is written only when a pixel changed since the last save, every 5 seconds and on Ctrl+C. Each save writes `canvas.bin.tmp` first and then swaps it in over `canvas.bin` in one step, so a crash mid-save leaves either the old file or the new one, never neither. On start, a missing file means a blank canvas; a damaged file, or one saved at a different size, is ignored and replaced at the next save.

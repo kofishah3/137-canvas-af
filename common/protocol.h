@@ -31,6 +31,11 @@
 #define PROTO_PLACE_ACK_PAYLOAD_SIZE 4u
 #define PROTO_PLACE_REJECT_PAYLOAD_SIZE 5u
 #define PROTO_BUDGET_PAYLOAD_SIZE 10u
+#define PROTO_PIN_MIN 4u
+#define PROTO_PIN_MAX 8u
+#define PROTO_ADMIN_MAX_PAYLOAD_SIZE (7u + PROTO_PIN_MAX)
+#define PROTO_ADMIN_RESULT_PAYLOAD_SIZE 2u
+#define PROTO_MAX_REFILL_MS 600000u
 
 typedef struct
 {
@@ -45,6 +50,7 @@ typedef enum
 {
     MSG_HELLO = 0x01,
     MSG_PLACE_PIXEL = 0x02,
+    MSG_ADMIN = 0x03,
 
     MSG_WELCOME = 0x81,
     MSG_CANVAS_SNAPSHOT = 0x82,
@@ -54,8 +60,24 @@ typedef enum
     MSG_BUDGET = 0x86,
     MSG_PLAYER_JOINED = 0x87,
     MSG_PLAYER_LEFT = 0x88,
-    MSG_NAME_TAKEN = 0x89
+    MSG_NAME_TAKEN = 0x89,
+    MSG_ADMIN_RESULT = 0x8A
 } ProtoMsgType;
+
+typedef enum
+{
+    ADMIN_CHECK_PIN = 0,
+    ADMIN_SET_RULES = 1,
+    ADMIN_CLEAR_CANVAS = 2
+} ProtoAdminAction;
+
+typedef enum
+{
+    ADMIN_OK = 0,
+    ADMIN_WRONG_PIN = 1,
+    ADMIN_DISABLED = 2,
+    ADMIN_BAD_RULES = 3
+} ProtoAdminResult;
 
 typedef enum
 {
@@ -133,6 +155,20 @@ typedef struct
     uint32_t refill_ms;
 } ProtoBudget;
 
+typedef struct
+{
+    char pin[PROTO_PIN_MAX + 1];
+    uint8_t action;
+    uint8_t pixel_budget;
+    uint32_t refill_ms;
+} ProtoAdmin;
+
+typedef struct
+{
+    uint8_t action;
+    uint8_t result;
+} ProtoAdminReply;
+
 void proto_write_u16(uint8_t *dst, uint16_t v);
 void proto_write_u32(uint8_t *dst, uint32_t v);
 uint16_t proto_read_u16(const uint8_t *src);
@@ -151,6 +187,8 @@ size_t proto_encode_budget(uint8_t *dst, size_t dst_cap, const ProtoBudget *msg)
 size_t proto_encode_player_joined(uint8_t *dst, size_t dst_cap, const ProtoPlayer *msg);
 size_t proto_encode_player_left(uint8_t *dst, size_t dst_cap, uint32_t client_id);
 size_t proto_encode_name_taken(uint8_t *dst, size_t dst_cap);
+size_t proto_encode_admin(uint8_t *dst, size_t dst_cap, const ProtoAdmin *msg);
+size_t proto_encode_admin_result(uint8_t *dst, size_t dst_cap, const ProtoAdminReply *msg);
 size_t proto_encode_canvas_snapshot(uint8_t *dst, size_t dst_cap,
                                     uint16_t width, uint16_t height,
                                     const uint8_t *pixels);
@@ -166,8 +204,11 @@ bool proto_decode_place_reject(const uint8_t *payload, size_t payload_len, Proto
 bool proto_decode_budget(const uint8_t *payload, size_t payload_len, ProtoBudget *out);
 bool proto_decode_player_joined(const uint8_t *payload, size_t payload_len, ProtoPlayer *out);
 bool proto_decode_player_left(const uint8_t *payload, size_t payload_len, uint32_t *out_client_id);
+bool proto_decode_admin(const uint8_t *payload, size_t payload_len, ProtoAdmin *out);
+bool proto_decode_admin_result(const uint8_t *payload, size_t payload_len, ProtoAdminReply *out);
 
 bool proto_name_is_valid(const char *name);
+bool proto_pin_is_valid(const char *pin);
 
 const char *proto_reject_reason_str(uint8_t reason);
 
