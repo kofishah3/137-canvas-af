@@ -176,6 +176,8 @@ Every player sees everyone's mouse position on the canvas. Positions are in **ca
 - `void net_client_disconnect(NetClient *nc)` — closes the connection (or cancels discovery) cleanly.
 - `void net_client_poll(NetClient *nc, uint32_t dt_ms)` — call **once per frame**. Drives discovery, connecting, handshaking, sending, receiving, canvas updates, and the cooldown countdown without blocking Raylib.
 - `bool net_client_send_pixel(NetClient *nc, uint16_t x, uint16_t y, uint8_t color)` — queues a pixel placement request.
+- `void net_client_set_cursor(NetClient *nc, bool on_canvas, uint16_t x, uint16_t y)` — call **once per frame** with the mouse position in canvas pixels (`on_canvas = false` when the mouse is off the canvas). `net_client` decides when to send it: right after `WELCOME`, on movement at most every 50 ms, at least once a second, and once hidden when the mouse leaves the canvas.
+- `size_t net_client_get_cursors(const NetClient *nc, ProtoCursor *out, size_t out_cap)` — copies everyone else's cursors from the latest `CURSOR_BATCH` (your own is left out) and returns how many. `PROTO_CURSOR_BATCH_MAX` is enough room. Empty while disconnected.
 - `const NetClientView *net_client_get_view(const NetClient *nc)` — read-only struct containing:
   - `state` (`NET_STATE_DISCONNECTED`, `DISCOVERING`, `CONNECTING`, `HANDSHAKING`, `SYNCING`, `CONNECTED`, `ERROR`)
   - `client_id`, `server_ip`, `tcp_port`

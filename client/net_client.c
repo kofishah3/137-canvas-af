@@ -16,6 +16,11 @@
 #define NET_HANDSHAKE_TIMEOUT_MS 5000u
 #define NET_DISCOVER_INTERVAL_MS 500u
 #define NET_DISCOVER_TIMEOUT_MS 10000u
+#define NET_CURSOR_PORT PROTO_DEFAULT_DISCOVERY_PORT
+#define NET_CURSOR_MOVE_INTERVAL_MS 50u
+#define NET_CURSOR_KEEPALIVE_INTERVAL_MS 1000u
+#define NET_CURSOR_STALE_MS 3000u
+#define NET_CURSOR_MAX_READS_PER_POLL 64
 
 static int g_platform_refcount = 0;
 
@@ -26,6 +31,18 @@ struct NetClient
     net_socket_t disc_sock;
     uint16_t disc_port;
     uint32_t disc_probe_elapsed_ms;
+
+    net_socket_t cursor_sock;
+    struct sockaddr_in cursor_server_addr;
+    uint16_t cursor_x;
+    uint16_t cursor_y;
+    uint16_t sent_cursor_x;
+    uint16_t sent_cursor_y;
+    bool cursor_first_send_pending;
+    uint32_t ms_since_cursor_send;
+    uint32_t ms_since_cursor_batch;
+    ProtoCursor other_cursors[PROTO_CURSOR_BATCH_MAX];
+    size_t other_cursor_count;
 
     uint8_t *canvas_buf;
     size_t canvas_buf_cap;
@@ -111,6 +128,13 @@ static void close_transport(NetClient *nc)
         net_close_socket(nc->disc_sock);
         nc->disc_sock = NET_INVALID_SOCKET;
     }
+    if (nc->cursor_sock != NET_INVALID_SOCKET)
+    {
+        net_close_socket(nc->cursor_sock);
+        nc->cursor_sock = NET_INVALID_SOCKET;
+    }
+    nc->cursor_first_send_pending = false;
+    nc->other_cursor_count = 0;
     nc->disc_port = 0;
     nc->disc_probe_elapsed_ms = 0;
     nc->rx_len = 0;
@@ -276,6 +300,44 @@ static bool start_handshake(NetClient *nc)
     return true;
 }
 
+static void open_cursor_socket(NetClient *nc)
+{
+    struct sockaddr_in server_addr;
+    memset(&server_addr, 0, sizeof(server_addr));
+    server_addr.sin_family = AF_INET;
+    server_addr.sin_port = htons((uint16_t)NET_CURSOR_PORT);
+    if (inet_pton(AF_INET, nc->view.server_ip, &server_addr.sin_addr) != 1)
+    {
+        return;
+    }
+
+    net_socket_t sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock == NET_INVALID_SOCKET)
+    {
+        return;
+    }
+
+    struct sockaddr_in local;
+    memset(&local, 0, sizeof(local));
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_ANY);
+    local.sin_port = 0;
+
+    if (net_set_nonblocking(sock, 1) != 0 ||
+        bind(sock, (const struct sockaddr *)&local, (net_socklen_t)sizeof(local)) != 0)
+    {
+        net_close_socket(sock);
+        return;
+    }
+
+    nc->cursor_sock = sock;
+    nc->cursor_server_addr = server_addr;
+    nc->cursor_first_send_pending = true;
+    nc->ms_since_cursor_send = 0;
+    nc->ms_since_cursor_batch = 0;
+    nc->other_cursor_count = 0;
+}
+
 static bool handle_welcome(NetClient *nc, const uint8_t *payload, size_t payload_len)
 {
     if (nc->view.state != NET_STATE_HANDSHAKING)
@@ -308,6 +370,8 @@ static bool handle_welcome(NetClient *nc, const uint8_t *payload, size_t payload
     nc->state_elapsed_ms = 0;
     snprintf(nc->view.status_message, sizeof(nc->view.status_message),
              "Connected as client #%u, loading canvas...", w.client_id);
+
+    open_cursor_socket(nc);
 
     NetEvent ev;
     memset(&ev, 0, sizeof(ev));
@@ -501,6 +565,115 @@ static bool dispatch_frame(NetClient *nc, uint8_t type, const uint8_t *payload, 
         return handle_place_reject(nc, payload, payload_len);
     default:
         return true;
+    }
+}
+
+static void send_cursor_update(NetClient *nc)
+{
+    ProtoCursor update;
+    update.client_id = nc->view.client_id;
+    update.x = nc->cursor_x;
+    update.y = nc->cursor_y;
+
+    uint8_t packet[PROTO_CURSOR_UPDATE_SIZE];
+    size_t n = proto_encode_cursor_update(packet, sizeof(packet), &update);
+    if (n == 0)
+    {
+        return;
+    }
+
+    (void)net_sendto(nc->cursor_sock, packet, n, (const struct sockaddr *)&nc->cursor_server_addr,
+                     (net_socklen_t)sizeof(nc->cursor_server_addr));
+    nc->sent_cursor_x = nc->cursor_x;
+    nc->sent_cursor_y = nc->cursor_y;
+    nc->cursor_first_send_pending = false;
+    nc->ms_since_cursor_send = 0;
+}
+
+static bool is_from_cursor_server(const NetClient *nc, const struct sockaddr_in *from)
+{
+    return from->sin_addr.s_addr == nc->cursor_server_addr.sin_addr.s_addr &&
+           from->sin_port == nc->cursor_server_addr.sin_port;
+}
+
+static void store_cursor_batch(NetClient *nc, const ProtoCursor *cursors, size_t count)
+{
+    nc->other_cursor_count = 0;
+    for (size_t i = 0; i < count; i++)
+    {
+        if (cursors[i].client_id != nc->view.client_id)
+        {
+            nc->other_cursors[nc->other_cursor_count++] = cursors[i];
+        }
+    }
+    nc->ms_since_cursor_batch = 0;
+}
+
+static void receive_cursor_batches(NetClient *nc)
+{
+    for (int reads = 0; reads < NET_CURSOR_MAX_READS_PER_POLL; reads++)
+    {
+        uint8_t packet[PROTO_CURSOR_BATCH_MAX_SIZE];
+        struct sockaddr_in from;
+        memset(&from, 0, sizeof(from));
+        net_socklen_t from_len = (net_socklen_t)sizeof(from);
+
+        int n = net_recvfrom(nc->cursor_sock, packet, sizeof(packet),
+                             (struct sockaddr *)&from, &from_len);
+        if (n > 0)
+        {
+            ProtoCursor cursors[PROTO_CURSOR_BATCH_MAX];
+            size_t count = 0;
+            if (is_from_cursor_server(nc, &from) &&
+                proto_decode_cursor_batch(packet, (size_t)n, cursors, PROTO_CURSOR_BATCH_MAX, &count))
+            {
+                store_cursor_batch(nc, cursors, count);
+            }
+        }
+        else if (n == 0)
+        {
+            break;
+        }
+        else
+        {
+            int err = net_last_error();
+            if (net_err_interrupted(err))
+            {
+                continue;
+            }
+#ifdef _WIN32
+            if (err == WSAECONNRESET)
+            {
+                continue;
+            }
+#endif
+            break;
+        }
+    }
+}
+
+static void poll_cursors(NetClient *nc, uint32_t dt_ms)
+{
+    if (nc->cursor_sock == NET_INVALID_SOCKET)
+    {
+        return;
+    }
+
+    receive_cursor_batches(nc);
+
+    nc->ms_since_cursor_batch += dt_ms;
+    if (nc->ms_since_cursor_batch >= NET_CURSOR_STALE_MS)
+    {
+        nc->other_cursor_count = 0;
+    }
+
+    nc->ms_since_cursor_send += dt_ms;
+    bool moved = nc->cursor_x != nc->sent_cursor_x || nc->cursor_y != nc->sent_cursor_y;
+    bool move_due = moved && nc->ms_since_cursor_send >= NET_CURSOR_MOVE_INTERVAL_MS;
+    bool keepalive_due = nc->ms_since_cursor_send >= NET_CURSOR_KEEPALIVE_INTERVAL_MS;
+    if (nc->cursor_first_send_pending || move_due || keepalive_due)
+    {
+        send_cursor_update(nc);
     }
 }
 
@@ -816,6 +989,9 @@ NetClient *net_client_create(void)
 
     nc->sock = NET_INVALID_SOCKET;
     nc->disc_sock = NET_INVALID_SOCKET;
+    nc->cursor_sock = NET_INVALID_SOCKET;
+    nc->cursor_x = PROTO_CURSOR_HIDDEN;
+    nc->cursor_y = PROTO_CURSOR_HIDDEN;
     nc->view.state = NET_STATE_DISCONNECTED;
     nc->view.palette_size = (uint8_t)PROTO_PALETTE_MAX;
     copy_str(nc->view.status_message, sizeof(nc->view.status_message), "Disconnected");
@@ -1129,6 +1305,8 @@ void net_client_poll(NetClient *nc, uint32_t dt_ms)
     {
         poll_read_and_parse(nc);
     }
+
+    poll_cursors(nc, dt_ms);
 }
 
 bool net_client_send_pixel(NetClient *nc, uint16_t x, uint16_t y, uint8_t color)
@@ -1163,6 +1341,33 @@ bool net_client_send_pixel(NetClient *nc, uint16_t x, uint16_t y, uint8_t color)
     }
 
     return enqueue_tx(nc, frame, n);
+}
+
+void net_client_set_cursor(NetClient *nc, bool on_canvas, uint16_t x, uint16_t y)
+{
+    if (nc == NULL)
+    {
+        return;
+    }
+    if (!on_canvas || x >= nc->view.canvas_width || y >= nc->view.canvas_height)
+    {
+        nc->cursor_x = PROTO_CURSOR_HIDDEN;
+        nc->cursor_y = PROTO_CURSOR_HIDDEN;
+        return;
+    }
+    nc->cursor_x = x;
+    nc->cursor_y = y;
+}
+
+size_t net_client_get_cursors(const NetClient *nc, ProtoCursor *out, size_t out_cap)
+{
+    if (nc == NULL || out == NULL)
+    {
+        return 0;
+    }
+    size_t count = (nc->other_cursor_count < out_cap) ? nc->other_cursor_count : out_cap;
+    memcpy(out, nc->other_cursors, count * sizeof(ProtoCursor));
+    return count;
 }
 
 const NetClientView *net_client_get_view(const NetClient *nc)
