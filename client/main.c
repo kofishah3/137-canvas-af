@@ -17,6 +17,8 @@
 #define FEED_LINE_SIZE 64
 #define NAME_BOX_WIDTH 360
 #define NAME_BOX_HEIGHT 48
+#define GRID_MIN_CELL_SIZE 6.0f
+#define GRID_COLOR ((Color){128, 128, 128, 110})
 
 typedef enum
 {
@@ -48,6 +50,7 @@ typedef struct
     float notice_remaining;
     ActivityFeed feed;
     bool player_list_loaded;
+    bool show_grid;
 } CanvasScreen;
 
 static void update_canvas_texture(NetClient *client, const NetClientView *view,
@@ -195,6 +198,66 @@ static void draw_other_cursors(const NetClient *client, const NetClientView *vie
                       (Color){0, 0, 0, 170});
         DrawText(label, label_x, label_y, CURSOR_LABEL_FONT_SIZE, color);
     }
+}
+
+static void draw_grid(const NetClientView *view, Rectangle destination)
+{
+    float cell_width = destination.width / (float)view->canvas_width;
+    float cell_height = destination.height / (float)view->canvas_height;
+    if (cell_width < GRID_MIN_CELL_SIZE || cell_height < GRID_MIN_CELL_SIZE)
+    {
+        return;
+    }
+
+    float screen_width = (float)GetScreenWidth();
+    float screen_height = (float)GetScreenHeight();
+    for (uint16_t x = 0; x <= view->canvas_width; x++)
+    {
+        float line_x = destination.x + (float)x * cell_width;
+        if (line_x >= 0.0f && line_x <= screen_width)
+        {
+            DrawRectangleRec((Rectangle){line_x, destination.y, 1.0f, destination.height},
+                             GRID_COLOR);
+        }
+    }
+    for (uint16_t y = 0; y <= view->canvas_height; y++)
+    {
+        float line_y = destination.y + (float)y * cell_height;
+        if (line_y >= 0.0f && line_y <= screen_height)
+        {
+            DrawRectangleRec((Rectangle){destination.x, line_y, destination.width, 1.0f},
+                             GRID_COLOR);
+        }
+    }
+}
+
+static void draw_hover_preview(const NetClient *client, const NetClientView *view,
+                               Rectangle destination, uint16_t x, uint16_t y,
+                               uint8_t selected_color, Color color)
+{
+    float cell_width = destination.width / (float)view->canvas_width;
+    float cell_height = destination.height / (float)view->canvas_height;
+    Rectangle cell = {destination.x + (float)x * cell_width,
+                      destination.y + (float)y * cell_height,
+                      cell_width, cell_height};
+    DrawRectangleRec(cell, color);
+
+    uint8_t current_color = 0;
+    if (net_client_get_pixel(client, x, y, &current_color) && current_color == selected_color)
+    {
+        int brightness = (color.r * 299 + color.g * 587 + color.b * 114) / 1000;
+        DrawRectangleLinesEx(cell, 1.0f, brightness > 128 ? DARKGRAY : RAYWHITE);
+    }
+}
+
+static void draw_pixel_position(uint16_t x, uint16_t y)
+{
+    const char *label = TextFormat("Pixel: %u, %u", (unsigned)x, (unsigned)y);
+    int label_x = SIDEBAR_WIDTH + 16;
+    int label_y = GetScreenHeight() - 28;
+    DrawRectangle(label_x - 6, label_y - 4, MeasureText(label, 14) + 12, 22,
+                  (Color){0, 0, 0, 180});
+    DrawText(label, label_x, label_y, 14, RAYWHITE);
 }
 
 static Rectangle palette_button(int index)
@@ -444,6 +507,10 @@ static void update_canvas_screen(NetClient *client, CanvasScreen *screen, Screen
             screen->zoom = 12.0f;
         }
     }
+    if (IsKeyPressed(KEY_G))
+    {
+        screen->show_grid = !screen->show_grid;
+    }
     if (IsMouseButtonDown(MOUSE_BUTTON_RIGHT))
     {
         Vector2 delta = GetMouseDelta();
@@ -552,7 +619,9 @@ static void draw_sidebar(const NetClientView *view, const CanvasScreen *screen,
     draw_pixel_budget(view, 350);
     DrawText("Left-click: place pixel", 16, 416, 11, LIGHTGRAY);
     DrawText("Wheel: zoom  Right-drag: pan", 16, 432, 11, LIGHTGRAY);
-    draw_feed(&screen->feed, 460);
+    DrawText(screen->show_grid ? "G: hide grid (zoom in to see it)" : "G: show grid",
+             16, 448, 11, LIGHTGRAY);
+    draw_feed(&screen->feed, 470);
 
     Rectangle done = done_button();
     bool hovered = CheckCollisionPointRec(GetMousePosition(), done);
@@ -580,13 +649,22 @@ static void draw_canvas_screen(const NetClient *client, const CanvasScreen *scre
         DrawTexturePro(screen->texture,
                        (Rectangle){0, 0, (float)view->canvas_width, (float)view->canvas_height},
                        destination, (Vector2){0, 0}, 0.0f, WHITE);
-        draw_other_cursors(client, view, destination);
+        if (screen->show_grid)
+        {
+            draw_grid(view, destination);
+        }
         uint16_t x = 0;
         uint16_t y = 0;
-        if (mouse_to_pixel(view, destination, mouse, &x, &y))
+        bool hovering = mouse_to_pixel(view, destination, mouse, &x, &y);
+        if (hovering)
         {
-            DrawText(TextFormat("Pixel: %u, %u", (unsigned)x, (unsigned)y),
-                     SIDEBAR_WIDTH + 16, GetScreenHeight() - 24, 14, RAYWHITE);
+            draw_hover_preview(client, view, destination, x, y, screen->selected_color,
+                               palette_color(screen->selected_color));
+        }
+        draw_other_cursors(client, view, destination);
+        if (hovering)
+        {
+            draw_pixel_position(x, y);
         }
     }
     else
@@ -652,7 +730,7 @@ int main(void)
 
     Screen current = SCREEN_NAME;
     NameEntry entry = {0};
-    CanvasScreen canvas = {.selected_color = 3, .zoom = 1.0f};
+    CanvasScreen canvas = {.selected_color = 3, .zoom = 1.0f, .show_grid = true};
     double last_active_time = GetTime();
     float fractional_ms = 0.0f;
 
