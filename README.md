@@ -59,4 +59,8 @@ On Windows, run these in the MSYS2 UCRT64 terminal. You'll get `bin/server.exe` 
 ./bin/server
 ./bin/client
 ```
-Right now these just print / show "hello". If both work, your setup is good.
+Start the server first. Clients find it on their own (UDP broadcast on port 7779), so nobody types an IP address. Run several clients to see pixels show up on every window.
+
+To change the cooldown (in milliseconds), run `./bin/server -c 2000`. How the server works is in [SERVER_NETWORKING.md](SERVER_NETWORKING.md).
+
+The first time it runs, Windows Firewall asks whether to allow the server: allow it on **private networks**, or other laptops won't find it. Stop the server with Ctrl+C.

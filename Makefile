@@ -37,7 +37,7 @@ else
     RAYLIB_LIBS   += -lm
 endif
 
-SERVER_LOGIC = $(filter-out server/main.c,$(SERVER))
+SERVER_LOGIC = $(filter-out server/main.c server/net_server.c,$(SERVER))
 
 .PHONY: all server client test clean
 
