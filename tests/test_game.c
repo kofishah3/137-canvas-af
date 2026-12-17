@@ -446,6 +446,133 @@ static void test_game_restores_saved_canvas(void)
     game_free(&after);
 }
 
+static void test_cursor_packets(void)
+{
+    uint8_t buf[PROTO_CURSOR_BATCH_MAX_SIZE];
+    ProtoCursor sent = {7, 120, 45};
+    ProtoCursor got;
+
+    CHECK(proto_encode_cursor_update(buf, sizeof(buf), &sent) == PROTO_CURSOR_UPDATE_SIZE);
+    CHECK(proto_decode_cursor_update(buf, PROTO_CURSOR_UPDATE_SIZE, &got));
+    CHECK(got.client_id == 7 && got.x == 120 && got.y == 45);
+    CHECK(!proto_decode_cursor_update(buf, PROTO_CURSOR_UPDATE_SIZE - 1, &got));
+
+    ProtoDiscoverReq req;
+    CHECK(!proto_decode_discover_req(buf, PROTO_CURSOR_UPDATE_SIZE, &req));
+
+    ProtoCursor batch[2] = {{1, 0, 0}, {2, 255, 255}};
+    ProtoCursor received[PROTO_CURSOR_BATCH_MAX];
+    size_t count = 0;
+    size_t len = proto_encode_cursor_batch(buf, sizeof(buf), batch, 2);
+    CHECK(len == PROTO_CURSOR_BATCH_HEADER_SIZE + 2 * PROTO_CURSOR_ENTRY_SIZE);
+    CHECK(proto_decode_cursor_batch(buf, len, received, PROTO_CURSOR_BATCH_MAX, &count));
+    CHECK(count == 2 && received[1].client_id == 2 && received[1].x == 255);
+    CHECK(!proto_decode_cursor_batch(buf, len - 1, received, PROTO_CURSOR_BATCH_MAX, &count));
+    CHECK(!proto_decode_cursor_batch(buf, len, received, 1, &count));
+    CHECK(!proto_decode_cursor_update(buf, len, &got));
+
+    CHECK(proto_encode_cursor_batch(buf, sizeof(buf), NULL, 0) == PROTO_CURSOR_BATCH_HEADER_SIZE);
+    CHECK(proto_decode_cursor_batch(buf, PROTO_CURSOR_BATCH_HEADER_SIZE, received,
+                                    PROTO_CURSOR_BATCH_MAX, &count));
+    CHECK(count == 0);
+}
+
+static size_t visible_cursors(const Game *g, ProtoCursor *out)
+{
+    uint8_t buf[PROTO_CURSOR_BATCH_MAX_SIZE];
+    size_t count = 0;
+    size_t len = game_encode_cursors(g, buf, sizeof(buf));
+    CHECK(proto_decode_cursor_batch(buf, len, out, PROTO_CURSOR_BATCH_MAX, &count));
+    return count;
+}
+
+static void test_cursor_moves(void)
+{
+    Game g;
+    Outbox out = {0};
+    ProtoCursor shown[PROTO_CURSOR_BATCH_MAX];
+    CHECK(game_init(&g, 16, 8, 5000, capture_send, &out));
+    join(&g, 3, TEST_IP);
+    uint32_t id = g.clients[3].id;
+
+    uint32_t version = g.cursor_version;
+    ProtoCursor cursor = {id, 4, 5};
+    CHECK(game_on_cursor(&g, &cursor, TEST_IP, 0) == 3);
+    CHECK(g.cursor_version != version);
+    CHECK(visible_cursors(&g, shown) == 1);
+    CHECK(shown[0].client_id == id && shown[0].x == 4 && shown[0].y == 5);
+
+    version = g.cursor_version;
+    CHECK(game_on_cursor(&g, &cursor, TEST_IP, 100) == 3);
+    CHECK(g.cursor_version == version);
+
+    cursor.x = PROTO_CURSOR_HIDDEN;
+    cursor.y = PROTO_CURSOR_HIDDEN;
+    CHECK(game_on_cursor(&g, &cursor, TEST_IP, 200) == 3);
+    CHECK(g.cursor_version != version);
+    CHECK(visible_cursors(&g, shown) == 0);
+    game_free(&g);
+}
+
+static void test_cursor_rejects_bad_updates(void)
+{
+    Game g;
+    Outbox out = {0};
+    ProtoCursor shown[PROTO_CURSOR_BATCH_MAX];
+    CHECK(game_init(&g, 16, 8, 5000, capture_send, &out));
+    join(&g, 0, TEST_IP);
+    uint32_t id = g.clients[0].id;
+
+    ProtoCursor unknown_client = {id + 100, 1, 1};
+    CHECK(game_on_cursor(&g, &unknown_client, TEST_IP, 0) == -1);
+
+    ProtoCursor from_elsewhere = {id, 1, 1};
+    CHECK(game_on_cursor(&g, &from_elsewhere, OTHER_IP, 0) == -1);
+
+    ProtoCursor off_canvas = {id, 16, 0};
+    CHECK(game_on_cursor(&g, &off_canvas, TEST_IP, 0) == -1);
+
+    game_on_connect(&g, 1, TEST_IP);
+    ProtoCursor not_joined = {0, 1, 1};
+    CHECK(game_on_cursor(&g, &not_joined, TEST_IP, 0) == -1);
+
+    CHECK(visible_cursors(&g, shown) == 0);
+    game_free(&g);
+}
+
+static void test_cursor_disappears(void)
+{
+    Game g;
+    Outbox out = {0};
+    ProtoCursor shown[PROTO_CURSOR_BATCH_MAX];
+    CHECK(game_init(&g, 16, 8, 5000, capture_send, &out));
+    join(&g, 0, TEST_IP);
+    join(&g, 1, OTHER_IP);
+    ProtoCursor first = {g.clients[0].id, 1, 1};
+    ProtoCursor second = {g.clients[1].id, 2, 2};
+    game_on_cursor(&g, &first, TEST_IP, 0);
+    game_on_cursor(&g, &second, OTHER_IP, 2000);
+
+    uint32_t version = g.cursor_version;
+    game_hide_idle_cursors(&g, GAME_CURSOR_TIMEOUT_MS - 1);
+    CHECK(g.cursor_version == version);
+    CHECK(visible_cursors(&g, shown) == 2);
+
+    game_hide_idle_cursors(&g, GAME_CURSOR_TIMEOUT_MS);
+    CHECK(g.cursor_version != version);
+    CHECK(visible_cursors(&g, shown) == 1 && shown[0].client_id == second.client_id);
+
+    version = g.cursor_version;
+    game_on_disconnect(&g, 1);
+    CHECK(g.cursor_version != version);
+    CHECK(visible_cursors(&g, shown) == 0);
+
+    version = g.cursor_version;
+    game_on_disconnect(&g, 0);
+    CHECK(g.cursor_version == version);
+    game_free(&g);
+}
+
 int main(void)
 {
     test_canvas();
@@ -462,6 +589,10 @@ int main(void)
     test_canvas_load_rejects_bad_files();
     test_game_saves_only_after_changes();
     test_game_restores_saved_canvas();
+    test_cursor_packets();
+    test_cursor_moves();
+    test_cursor_rejects_bad_updates();
+    test_cursor_disappears();
 
     if (failures == 0)
     {

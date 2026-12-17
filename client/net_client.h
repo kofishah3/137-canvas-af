@@ -108,6 +108,10 @@ void net_client_poll(NetClient *nc, uint32_t dt_ms);
 
 bool net_client_send_pixel(NetClient *nc, uint16_t x, uint16_t y, uint8_t color);
 
+void net_client_set_cursor(NetClient *nc, bool on_canvas, uint16_t x, uint16_t y);
+
+size_t net_client_get_cursors(const NetClient *nc, ProtoCursor *out, size_t out_cap);
+
 const NetClientView *net_client_get_view(const NetClient *nc);
 
 void net_client_clear_dirty(NetClient *nc);

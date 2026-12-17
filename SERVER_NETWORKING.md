@@ -25,12 +25,12 @@ This document describes how the **server networking** module works: the sockets 
 | Socket        | Type | Port   | Purpose                                                     |
 | :------------ | :--- | :----- | :---------------------------------------------------------- |
 | `listen_sock` | TCP  | `7777` | Joining, canvas snapshot, placing pixels, pixel updates     |
-| `disc_sock`   | UDP  | `7779` | Answers discovery broadcasts so nobody types an IP address  |
+| `disc_sock`   | UDP  | `7779` | Answers discovery broadcasts, receives and sends live cursors |
 | one per client| TCP  | `7777` | Created by `accept()`, one for each connected player        |
 
 Both listening sockets bind to `INADDR_ANY`, so the server answers on every network interface (Wi-Fi, Ethernet, localhost). All sockets are **non-blocking**, so a slow client never freezes the server.
 
-If UDP port `7779` is taken, the server still runs, but clients can't discover it.
+If UDP port `7779` is taken, the server still runs, but clients can't discover it and there are no live cursors.
 
 ---
 
@@ -39,9 +39,9 @@ If UDP port `7779` is taken, the server still runs, but clients can't discover i
 One thread serves every client. Each call to `net_server_poll()`:
 
 1. Puts the listener, the discovery socket and every client socket in a read set. Clients with queued output also go in a write set.
-2. Calls `select()`, which sleeps until a socket is ready or the timeout passes (`main.c` uses 1 second so Ctrl+C is noticed).
-3. Reads from ready clients, accepts new clients, answers discovery requests.
-4. Sends everything queued during this pass.
+2. Calls `select()`, which sleeps until a socket is ready or the timeout passes (at most 50 ms, so cursors go out on time).
+3. Reads from ready clients, accepts new clients, answers discovery requests, receives cursor updates.
+4. Sends the cursor list if it is due (see section 7), then everything queued during this pass.
 5. Closes clients that were marked for dropping.
 
 On Windows, `FD_SETSIZE` is raised to `128` because Winsock's `select()` only watches 64 sockets by default and we need 64 clients plus 2.
@@ -98,7 +98,19 @@ This works like ARP: a broadcast question to everyone, a unicast answer from the
 
 ---
 
-## 7. Running
+## 7. Live Cursors (UDP)
+
+Cursors use UDP because losing one position doesn't matter: the next one replaces it. Packet formats are in [CLIENT_NETWORKING.md](CLIENT_NETWORKING.md) section 4.
+
+1. Clients send `CURSOR_UPDATE` (their client ID and cursor position in canvas pixels) to port `7779`.
+2. `game_on_cursor()` ignores updates from unknown client IDs, from a different IP than that client's TCP connection, or outside the canvas. `x = y = 0xFFFF` hides the cursor.
+3. The server remembers the address each client's updates come from and sends `CURSOR_BATCH`, the list of every visible cursor, back to it.
+4. A batch goes out at most every 50 ms when something changed, and every 1 s anyway, so a lost packet is fixed within a second.
+5. A cursor disappears when its client leaves, hides it, or sends nothing for 3 s.
+
+---
+
+## 8. Running
 
 ```
 make server

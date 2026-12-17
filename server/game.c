@@ -234,6 +234,10 @@ void game_on_disconnect(Game *g, int slot)
     {
         remember_cooldown(g, cl->ip, cl->next_place_ms);
     }
+    if (cl->cursor_visible)
+    {
+        g->cursor_version++;
+    }
     memset(cl, 0, sizeof(*cl));
 }
 
@@ -273,4 +277,86 @@ bool game_save_canvas(Game *g, const char *path)
     }
     g->unsaved_changes = false;
     return true;
+}
+
+static int slot_of_client(const Game *g, uint32_t client_id)
+{
+    for (int i = 0; i < MAX_CLIENTS; i++)
+    {
+        if (g->clients[i].joined && g->clients[i].id == client_id)
+        {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void hide_cursor(Game *g, ClientState *cl)
+{
+    if (cl->cursor_visible)
+    {
+        cl->cursor_visible = false;
+        g->cursor_version++;
+    }
+}
+
+int game_on_cursor(Game *g, const ProtoCursor *cursor, uint32_t ip, uint64_t now_ms)
+{
+    int slot = slot_of_client(g, cursor->client_id);
+    if (slot < 0 || g->clients[slot].ip != ip)
+    {
+        return -1;
+    }
+
+    ClientState *cl = &g->clients[slot];
+    if (cursor->x == PROTO_CURSOR_HIDDEN || cursor->y == PROTO_CURSOR_HIDDEN)
+    {
+        hide_cursor(g, cl);
+        return slot;
+    }
+    if (!canvas_in_bounds(&g->canvas, cursor->x, cursor->y))
+    {
+        return -1;
+    }
+
+    bool moved = !cl->cursor_visible || cl->cursor_x != cursor->x || cl->cursor_y != cursor->y;
+    cl->cursor_visible = true;
+    cl->cursor_x = cursor->x;
+    cl->cursor_y = cursor->y;
+    cl->cursor_seen_ms = now_ms;
+    if (moved)
+    {
+        g->cursor_version++;
+    }
+    return slot;
+}
+
+void game_hide_idle_cursors(Game *g, uint64_t now_ms)
+{
+    for (int i = 0; i < MAX_CLIENTS; i++)
+    {
+        ClientState *cl = &g->clients[i];
+        if (cl->cursor_visible && now_ms - cl->cursor_seen_ms >= GAME_CURSOR_TIMEOUT_MS)
+        {
+            hide_cursor(g, cl);
+        }
+    }
+}
+
+size_t game_encode_cursors(const Game *g, uint8_t *dst, size_t dst_cap)
+{
+    ProtoCursor cursors[MAX_CLIENTS];
+    size_t count = 0;
+    for (int i = 0; i < MAX_CLIENTS; i++)
+    {
+        const ClientState *cl = &g->clients[i];
+        if (cl->cursor_visible)
+        {
+            cursors[count].client_id = cl->id;
+            cursors[count].x = cl->cursor_x;
+            cursors[count].y = cl->cursor_y;
+            count++;
+        }
+    }
+    return proto_encode_cursor_batch(dst, dst_cap, cursors, count);
 }

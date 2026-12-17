@@ -8,6 +8,8 @@
 #define PALETTE_COLUMNS 4
 #define PALETTE_BUTTON_SIZE 32
 #define PALETTE_SPACING 8
+#define CURSOR_MARKER_RADIUS 4.0f
+#define CURSOR_LABEL_FONT_SIZE 12
 
 static void update_canvas_texture(NetClient *client, const NetClientView *view,
                                   Image *image, Texture2D *texture)
@@ -96,6 +98,60 @@ static Rectangle canvas_destination(const NetClientView *view, float zoom, Vecto
     return destination;
 }
 
+static bool mouse_to_pixel(const NetClientView *view, Rectangle destination, Vector2 mouse,
+                           uint16_t *out_x, uint16_t *out_y)
+{
+    if (view == NULL || view->state != NET_STATE_CONNECTED || !IsCursorOnScreen() ||
+        destination.width <= 0.0f || destination.height <= 0.0f ||
+        !CheckCollisionPointRec(mouse, destination))
+    {
+        return false;
+    }
+    uint32_t x = (uint32_t)(((mouse.x - destination.x) / destination.width) * view->canvas_width);
+    uint32_t y = (uint32_t)(((mouse.y - destination.y) / destination.height) * view->canvas_height);
+    *out_x = (uint16_t)(x < view->canvas_width ? x : view->canvas_width - 1u);
+    *out_y = (uint16_t)(y < view->canvas_height ? y : view->canvas_height - 1u);
+    return true;
+}
+
+static Color cursor_color(uint32_t client_id)
+{
+    float hue = (float)((client_id * 137u) % 360u);
+    return ColorFromHSV(hue, 0.8f, 0.95f);
+}
+
+static void draw_other_cursors(const NetClient *client, const NetClientView *view,
+                               Rectangle destination)
+{
+    ProtoCursor cursors[PROTO_CURSOR_BATCH_MAX];
+    size_t count = net_client_get_cursors(client, cursors, PROTO_CURSOR_BATCH_MAX);
+    float pixel_width = destination.width / (float)view->canvas_width;
+    float pixel_height = destination.height / (float)view->canvas_height;
+
+    for (size_t i = 0; i < count; i++)
+    {
+        if (cursors[i].x >= view->canvas_width || cursors[i].y >= view->canvas_height)
+        {
+            continue;
+        }
+        Vector2 center = {
+            destination.x + ((float)cursors[i].x + 0.5f) * pixel_width,
+            destination.y + ((float)cursors[i].y + 0.5f) * pixel_height
+        };
+        Color color = cursor_color(cursors[i].client_id);
+        DrawCircleV(center, CURSOR_MARKER_RADIUS + 1.5f, BLACK);
+        DrawCircleV(center, CURSOR_MARKER_RADIUS, color);
+
+        const char *label = TextFormat("#%u", (unsigned)cursors[i].client_id);
+        int label_x = (int)center.x + 8;
+        int label_y = (int)center.y - CURSOR_LABEL_FONT_SIZE - 2;
+        int label_width = MeasureText(label, CURSOR_LABEL_FONT_SIZE);
+        DrawRectangle(label_x - 3, label_y - 2, label_width + 6, CURSOR_LABEL_FONT_SIZE + 4,
+                      (Color){0, 0, 0, 170});
+        DrawText(label, label_x, label_y, CURSOR_LABEL_FONT_SIZE, color);
+    }
+}
+
 static Rectangle palette_button(int index)
 {
     int column = index % PALETTE_COLUMNS;
@@ -165,6 +221,10 @@ int main(void)
 
         Vector2 mouse = GetMousePosition();
         Rectangle destination = canvas_destination(view, zoom, pan);
+        uint16_t hovered_x = 0;
+        uint16_t hovered_y = 0;
+        bool mouse_on_canvas = mouse_to_pixel(view, destination, mouse, &hovered_x, &hovered_y);
+        net_client_set_cursor(client, mouse_on_canvas, hovered_x, hovered_y);
 
         if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
         {
@@ -179,16 +239,9 @@ int main(void)
                 }
             }
 
-            if (!selected_palette && view != NULL &&
-                view->state == NET_STATE_CONNECTED &&
-                destination.width > 0.0f && destination.height > 0.0f &&
-                CheckCollisionPointRec(mouse, destination))
+            if (!selected_palette && mouse_on_canvas)
             {
-                uint16_t x = (uint16_t)(((mouse.x - destination.x) /
-                                         destination.width) * view->canvas_width);
-                uint16_t y = (uint16_t)(((mouse.y - destination.y) /
-                                         destination.height) * view->canvas_height);
-                if (!net_client_send_pixel(client, x, y, selected_color))
+                if (!net_client_send_pixel(client, hovered_x, hovered_y, selected_color))
                 {
                     snprintf(notice, sizeof(notice), "%s", view->status_message);
                     notice_remaining = 2.5f;
@@ -301,13 +354,11 @@ int main(void)
             DrawTexturePro(canvas_texture,
                            (Rectangle){0, 0, (float)view->canvas_width, (float)view->canvas_height},
                            destination, (Vector2){0, 0}, 0.0f, WHITE);
-            if (view->state == NET_STATE_CONNECTED &&
-                CheckCollisionPointRec(mouse, destination))
+            draw_other_cursors(client, view, destination);
+            uint16_t x = 0;
+            uint16_t y = 0;
+            if (mouse_to_pixel(view, destination, mouse, &x, &y))
             {
-                uint16_t x = (uint16_t)(((mouse.x - destination.x) /
-                                         destination.width) * view->canvas_width);
-                uint16_t y = (uint16_t)(((mouse.y - destination.y) /
-                                         destination.height) * view->canvas_height);
                 DrawText(TextFormat("Pixel: %u, %u", (unsigned)x, (unsigned)y),
                          SIDEBAR_WIDTH + 16, GetScreenHeight() - 24, 14, RAYWHITE);
             }
