@@ -63,4 +63,6 @@ Start the server first. Clients find it on their own (UDP broadcast on port 7779
 
 To change the cooldown (in milliseconds), run `./bin/server -c 2000`. How the server works is in [SERVER_NETWORKING.md](SERVER_NETWORKING.md).
 
+The canvas is saved to `canvas.bin` every few seconds and when you stop the server, and loaded again the next time it starts. To use another file, run `./bin/server -f my_canvas.bin`. To start with a blank canvas, delete the file.
+
 The first time it runs, Windows Firewall asks whether to allow the server: allow it on **private networks**, or other laptops won't find it. Stop the server with Ctrl+C.

@@ -535,3 +535,13 @@ bool net_server_poll(NetServer *ns, uint32_t timeout_ms)
     }
     return true;
 }
+
+CanvasLoadResult net_server_load_canvas(NetServer *ns, const char *path)
+{
+    return game_load_canvas(&ns->game, path);
+}
+
+bool net_server_save_canvas(NetServer *ns, const char *path)
+{
+    return game_save_canvas(&ns->game, path);
+}

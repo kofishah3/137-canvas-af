@@ -151,6 +151,7 @@ static bool handle_place_pixel(Game *g, int slot, const uint8_t *payload, size_t
     }
 
     canvas_set(&g->canvas, req.x, req.y, req.color);
+    g->unsaved_changes = true;
     cl->next_place_ms = now_ms + g->cooldown_ms;
 
     ProtoPlaceAck ack = {g->cooldown_ms};
@@ -253,4 +254,23 @@ bool game_on_message(Game *g, int slot, uint8_t type,
     default:
         return false;
     }
+}
+
+CanvasLoadResult game_load_canvas(Game *g, const char *path)
+{
+    return canvas_load(&g->canvas, path, g->palette_size);
+}
+
+bool game_save_canvas(Game *g, const char *path)
+{
+    if (!g->unsaved_changes)
+    {
+        return true;
+    }
+    if (!canvas_save(&g->canvas, path))
+    {
+        return false;
+    }
+    g->unsaved_changes = false;
+    return true;
 }
