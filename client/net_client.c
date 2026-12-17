@@ -14,12 +14,18 @@
 #define NET_EVENT_QUEUE_CAP 256u
 #define NET_CONNECT_TIMEOUT_MS 5000u
 #define NET_HANDSHAKE_TIMEOUT_MS 5000u
+#define NET_DISCOVER_INTERVAL_MS 500u
+#define NET_DISCOVER_TIMEOUT_MS 10000u
 
 static int g_platform_refcount = 0;
 
 struct NetClient
 {
     net_socket_t sock;
+
+    net_socket_t disc_sock;
+    uint16_t disc_port;
+    uint32_t disc_probe_elapsed_ms;
 
     uint8_t *canvas_buf;
     size_t canvas_buf_cap;
@@ -100,6 +106,13 @@ static void close_transport(NetClient *nc)
         net_close_socket(nc->sock);
         nc->sock = NET_INVALID_SOCKET;
     }
+    if (nc->disc_sock != NET_INVALID_SOCKET)
+    {
+        net_close_socket(nc->disc_sock);
+        nc->disc_sock = NET_INVALID_SOCKET;
+    }
+    nc->disc_port = 0;
+    nc->disc_probe_elapsed_ms = 0;
     nc->rx_len = 0;
     nc->tx_len = 0;
     nc->state_elapsed_ms = 0;
@@ -491,6 +504,134 @@ static bool dispatch_frame(NetClient *nc, uint8_t type, const uint8_t *payload, 
     }
 }
 
+static void send_discovery_probes(NetClient *nc)
+{
+    if (nc->disc_sock == NET_INVALID_SOCKET || nc->disc_port == 0)
+    {
+        return;
+    }
+
+    ProtoDiscoverReq req;
+    req.proto_version = (uint8_t)PROTO_VERSION;
+
+    uint8_t pkt[PROTO_DISCOVER_REQ_SIZE];
+    size_t n = proto_encode_discover_req(pkt, sizeof(pkt), &req);
+    if (n == 0)
+    {
+        return;
+    }
+
+    /* Also probe loopback so single-machine testing works without a LAN route. */
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(nc->disc_port);
+
+    dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    (void)net_sendto(nc->disc_sock, pkt, n, (const struct sockaddr *)&dst, (net_socklen_t)sizeof(dst));
+
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    (void)net_sendto(nc->disc_sock, pkt, n, (const struct sockaddr *)&dst, (net_socklen_t)sizeof(dst));
+}
+
+static void poll_discovering(NetClient *nc, uint32_t dt_ms)
+{
+    if (nc->disc_sock == NET_INVALID_SOCKET)
+    {
+        return;
+    }
+
+    nc->state_elapsed_ms += dt_ms;
+    nc->disc_probe_elapsed_ms += dt_ms;
+
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(nc->disc_sock, &rfds);
+
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 0;
+
+    int nfds = 0;
+#ifndef _WIN32
+    nfds = nc->disc_sock + 1;
+#endif
+
+    int ready = select(nfds, &rfds, NULL, NULL, &tv);
+    if (ready > 0 && FD_ISSET(nc->disc_sock, &rfds))
+    {
+        for (int reads = 0; reads < 64; reads++)
+        {
+            uint8_t buf[64];
+            struct sockaddr_in from;
+            memset(&from, 0, sizeof(from));
+            net_socklen_t from_len = (net_socklen_t)sizeof(from);
+
+            int n = net_recvfrom(nc->disc_sock, buf, sizeof(buf),
+                                 (struct sockaddr *)&from, &from_len);
+            if (n > 0)
+            {
+                ProtoDiscoverReply reply;
+                if (proto_decode_discover_reply(buf, (size_t)n, &reply) &&
+                    reply.proto_version == (uint8_t)PROTO_VERSION)
+                {
+                    char ip[64];
+                    if (inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip)) != NULL)
+                    {
+                        NetEvent ev;
+                        memset(&ev, 0, sizeof(ev));
+                        ev.type = NET_EVENT_SERVER_FOUND;
+                        copy_str(ev.data.discovered.server_ip,
+                                 sizeof(ev.data.discovered.server_ip), ip);
+                        ev.data.discovered.tcp_port = reply.tcp_port;
+                        push_event(nc, &ev);
+
+                        close_transport(nc);
+                        (void)net_client_connect(nc, ip, reply.tcp_port);
+                        return;
+                    }
+                }
+            }
+            else if (n == 0)
+            {
+                break;
+            }
+            else
+            {
+                int err = net_last_error();
+                if (net_err_would_block(err))
+                {
+                    break;
+                }
+                if (net_err_interrupted(err))
+                {
+                    continue;
+                }
+#ifdef _WIN32
+                // Ignore ICMP Port Unreachable from localhost probes before server starts
+                if (err == WSAECONNRESET)
+                {
+                    continue;
+                }
+#endif
+                break;
+            }
+        }
+    }
+
+    if (nc->state_elapsed_ms >= NET_DISCOVER_TIMEOUT_MS)
+    {
+        fail_connection(nc, "No server found on network (timed out)", false);
+        return;
+    }
+
+    if (nc->disc_probe_elapsed_ms >= NET_DISCOVER_INTERVAL_MS)
+    {
+        nc->disc_probe_elapsed_ms = 0;
+        send_discovery_probes(nc);
+    }
+}
+
 static void poll_connecting(NetClient *nc, uint32_t dt_ms)
 {
     nc->state_elapsed_ms += dt_ms;
@@ -674,6 +815,7 @@ NetClient *net_client_create(void)
     }
 
     nc->sock = NET_INVALID_SOCKET;
+    nc->disc_sock = NET_INVALID_SOCKET;
     nc->view.state = NET_STATE_DISCONNECTED;
     nc->view.palette_size = (uint8_t)PROTO_PALETTE_MAX;
     copy_str(nc->view.status_message, sizeof(nc->view.status_message), "Disconnected");
@@ -698,6 +840,83 @@ void net_client_destroy(NetClient *nc)
         g_platform_refcount = 0;
         net_platform_cleanup();
     }
+}
+
+bool net_client_discover(NetClient *nc, uint16_t discovery_port)
+{
+    if (nc == NULL)
+    {
+        return false;
+    }
+
+    uint16_t target_port = (discovery_port == 0)
+                               ? (uint16_t)PROTO_DEFAULT_DISCOVERY_PORT
+                               : discovery_port;
+
+    bool had_active_tcp = (nc->sock != NET_INVALID_SOCKET);
+    close_transport(nc);
+    if (had_active_tcp)
+    {
+        NetEvent ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.type = NET_EVENT_DISCONNECTED;
+        push_event(nc, &ev);
+    }
+
+    nc->view.client_id = 0;
+    nc->view.server_ip[0] = '\0';
+    nc->view.tcp_port = 0;
+    nc->view.canvas_width = 0;
+    nc->view.canvas_height = 0;
+    nc->view.canvas_pixels = NULL;
+    nc->view.canvas_dirty = false;
+    nc->view.cooldown_remaining_ms = 0;
+    nc->view.last_error[0] = '\0';
+
+    net_socket_t sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock == NET_INVALID_SOCKET)
+    {
+        fail_connection(nc, "Failed to create UDP discovery socket", false);
+        return false;
+    }
+
+    if (net_set_nonblocking(sock, 1) != 0)
+    {
+        net_close_socket(sock);
+        fail_connection(nc, "Failed to set non-blocking mode on discovery socket", false);
+        return false;
+    }
+
+    if (net_set_broadcast(sock, 1) != 0)
+    {
+        net_close_socket(sock);
+        fail_connection(nc, "Failed to enable UDP broadcast on discovery socket", false);
+        return false;
+    }
+
+    struct sockaddr_in local;
+    memset(&local, 0, sizeof(local));
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_ANY);
+    local.sin_port = 0;
+
+    if (bind(sock, (const struct sockaddr *)&local, (net_socklen_t)sizeof(local)) != 0)
+    {
+        net_close_socket(sock);
+        fail_connection(nc, "Failed to bind UDP discovery socket", false);
+        return false;
+    }
+
+    nc->disc_sock = sock;
+    nc->disc_port = target_port;
+    nc->disc_probe_elapsed_ms = 0;
+    nc->state_elapsed_ms = 0;
+    nc->view.state = NET_STATE_DISCOVERING;
+    snprintf(nc->view.status_message, sizeof(nc->view.status_message),
+             "Searching for server on UDP port %u...", (unsigned)target_port);
+
+    send_discovery_probes(nc);
+    return true;
 }
 
 bool net_client_connect(NetClient *nc, const char *host, uint16_t port)
@@ -843,6 +1062,12 @@ void net_client_poll(NetClient *nc, uint32_t dt_ms)
         {
             nc->view.cooldown_remaining_ms -= dt_ms;
         }
+    }
+
+    if (nc->view.state == NET_STATE_DISCOVERING)
+    {
+        poll_discovering(nc, dt_ms);
+        return;
     }
 
     if (nc->sock == NET_INVALID_SOCKET)
@@ -995,6 +1220,8 @@ const char *net_state_str(NetState state)
     {
     case NET_STATE_DISCONNECTED:
         return "Disconnected";
+    case NET_STATE_DISCOVERING:
+        return "Searching for Server";
     case NET_STATE_CONNECTING:
         return "Connecting";
     case NET_STATE_HANDSHAKING:

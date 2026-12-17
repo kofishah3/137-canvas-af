@@ -12,6 +12,7 @@ typedef struct NetClient NetClient;
 typedef enum
 {
     NET_STATE_DISCONNECTED = 0,
+    NET_STATE_DISCOVERING,
     NET_STATE_CONNECTING,
     NET_STATE_HANDSHAKING,
     NET_STATE_SYNCING,
@@ -22,6 +23,7 @@ typedef enum
 typedef enum
 {
     NET_EVENT_NONE = 0,
+    NET_EVENT_SERVER_FOUND,
     NET_EVENT_CONNECTED,
     NET_EVENT_SNAPSHOT_RECEIVED,
     NET_EVENT_PIXEL_UPDATE,
@@ -36,6 +38,11 @@ typedef struct
     NetEventType type;
     union
     {
+        struct
+        {
+            char server_ip[64];
+            uint16_t tcp_port;
+        } discovered;
         struct
         {
             uint32_t client_id;
@@ -90,6 +97,8 @@ typedef struct
 
 NetClient *net_client_create(void);
 void net_client_destroy(NetClient *nc);
+
+bool net_client_discover(NetClient *nc, uint16_t discovery_port);
 
 bool net_client_connect(NetClient *nc, const char *host, uint16_t port);
 
