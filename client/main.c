@@ -1,6 +1,7 @@
 #include "raylib.h"
 #include "net_client.h"
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -17,6 +18,7 @@
 #define FEED_LINE_SIZE 64
 #define NAME_BOX_WIDTH 360
 #define NAME_BOX_HEIGHT 48
+#define SERVER_IP_SIZE 16
 
 typedef enum
 {
@@ -48,6 +50,8 @@ typedef struct
     float notice_remaining;
     ActivityFeed feed;
     bool player_list_loaded;
+    char server_ip[SERVER_IP_SIZE];
+    bool server_ip_focused;
 } CanvasScreen;
 
 static void update_canvas_texture(NetClient *client, const NetClientView *view,
@@ -110,37 +114,59 @@ static void update_canvas_texture(NetClient *client, const NetClientView *view,
     net_client_clear_dirty(client);
 }
 
+static Rectangle canvas_area(void)
+{
+    return (Rectangle){
+        (float)SIDEBAR_WIDTH + 16.0f,
+        16.0f,
+        (float)GetScreenWidth() - (float)SIDEBAR_WIDTH - 32.0f,
+        (float)GetScreenHeight() - 32.0f
+    };
+}
+
 static Rectangle canvas_destination(const NetClientView *view, float zoom, Vector2 pan)
 {
     Rectangle destination = {0};
-    if (view == NULL || view->canvas_width == 0 || view->canvas_height == 0)
+    Rectangle area = canvas_area();
+    if (view == NULL || view->canvas_width == 0 || view->canvas_height == 0 ||
+        area.width <= 0.0f || area.height <= 0.0f)
     {
         return destination;
     }
 
-    float area_x = (float)SIDEBAR_WIDTH + 16.0f;
-    float area_y = 16.0f;
-    float area_width = (float)GetScreenWidth() - area_x - 16.0f;
-    float area_height = (float)GetScreenHeight() - area_y - 16.0f;
-    if (area_width <= 0.0f || area_height <= 0.0f)
-    {
-        return destination;
-    }
-
-    float scale_x = area_width / (float)view->canvas_width;
-    float scale_y = area_height / (float)view->canvas_height;
+    float scale_x = area.width / (float)view->canvas_width;
+    float scale_y = area.height / (float)view->canvas_height;
     float scale = (scale_x < scale_y ? scale_x : scale_y) * zoom;
     destination.width = (float)view->canvas_width * scale;
     destination.height = (float)view->canvas_height * scale;
-    destination.x = area_x + (area_width - destination.width) * 0.5f + pan.x;
-    destination.y = area_y + (area_height - destination.height) * 0.5f + pan.y;
+    destination.x = area.x + (area.width - destination.width) * 0.5f + pan.x;
+    destination.y = area.y + (area.height - destination.height) * 0.5f + pan.y;
     return destination;
+}
+
+static float clamp_float(float value, float low, float high)
+{
+    return value < low ? low : (value > high ? high : value);
+}
+
+static Vector2 clamp_canvas_pan(const NetClientView *view, float zoom, Vector2 pan)
+{
+    Rectangle centered = canvas_destination(view, zoom, (Vector2){0});
+    if (centered.width <= 0.0f || centered.height <= 0.0f)
+    {
+        return pan;
+    }
+    Rectangle area = canvas_area();
+    float slack_x = fabsf(area.width - centered.width) * 0.5f;
+    float slack_y = fabsf(area.height - centered.height) * 0.5f;
+    return (Vector2){clamp_float(pan.x, -slack_x, slack_x), clamp_float(pan.y, -slack_y, slack_y)};
 }
 
 static bool mouse_to_pixel(const NetClientView *view, Rectangle destination, Vector2 mouse,
                            uint16_t *out_x, uint16_t *out_y)
 {
     if (view == NULL || view->state != NET_STATE_CONNECTED || !IsCursorOnScreen() ||
+        mouse.x < (float)SIDEBAR_WIDTH ||
         destination.width <= 0.0f || destination.height <= 0.0f ||
         !CheckCollisionPointRec(mouse, destination))
     {
@@ -220,6 +246,45 @@ static Rectangle done_button(void)
     return (Rectangle){16.0f, (float)GetScreenHeight() - 48.0f, SIDEBAR_WIDTH - 32.0f, 32.0f};
 }
 
+static Rectangle server_ip_field(void)
+{
+    return (Rectangle){(float)SIDEBAR_WIDTH + 24.0f, 104.0f, 200.0f, 32.0f};
+}
+
+static Rectangle connect_button(void)
+{
+    return (Rectangle){(float)SIDEBAR_WIDTH + 232.0f, 104.0f, 110.0f, 32.0f};
+}
+
+static bool manual_connect_visible(const NetClientView *view)
+{
+    return view->state == NET_STATE_ERROR || view->state == NET_STATE_DISCONNECTED;
+}
+
+static bool ip_is_valid(const char *text)
+{
+    for (int part = 0; part < 4; part++)
+    {
+        int value = 0;
+        int digits = 0;
+        while (*text >= '0' && *text <= '9')
+        {
+            value = value * 10 + (*text - '0');
+            digits++;
+            text++;
+        }
+        if (digits == 0 || digits > 3 || value > 255)
+        {
+            return false;
+        }
+        if (part < 3 && *text++ != '.')
+        {
+            return false;
+        }
+    }
+    return *text == '\0';
+}
+
 static void feed_add(ActivityFeed *feed, const char *line)
 {
     memmove(feed->lines[1], feed->lines[0], (FEED_LINES - 1) * FEED_LINE_SIZE);
@@ -256,6 +321,7 @@ static void reset_canvas_screen(CanvasScreen *screen)
     screen->notice_remaining = 0.0f;
     memset(&screen->feed, 0, sizeof(screen->feed));
     screen->player_list_loaded = false;
+    screen->server_ip_focused = false;
 }
 
 static void trim_trailing_spaces(char *text)
@@ -306,6 +372,40 @@ static bool submit_name(NetClient *client, NameEntry *entry)
         return false;
     }
     return true;
+}
+
+static void type_server_ip(char *server_ip)
+{
+    size_t len = strlen(server_ip);
+    int key = GetCharPressed();
+    while (key > 0)
+    {
+        bool allowed = (key >= '0' && key <= '9') || key == '.';
+        if (allowed && len + 1 < SERVER_IP_SIZE)
+        {
+            server_ip[len++] = (char)key;
+            server_ip[len] = '\0';
+        }
+        key = GetCharPressed();
+    }
+    if ((IsKeyPressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE)) && len > 0)
+    {
+        server_ip[len - 1] = '\0';
+    }
+}
+
+static void connect_manually(NetClient *client, CanvasScreen *screen)
+{
+    screen->server_ip_focused = false;
+    if (!ip_is_valid(screen->server_ip))
+    {
+        show_notice(screen, "Type an IP like 192.168.1.10");
+        return;
+    }
+    if (!net_client_connect(client, screen->server_ip, (uint16_t)PROTO_DEFAULT_TCP_PORT))
+    {
+        show_notice(screen, net_client_get_view(client)->last_error);
+    }
 }
 
 static void log_out(NetClient *client, Screen *current, NameEntry *entry, const char *reason)
@@ -398,12 +498,25 @@ static void update_canvas_screen(NetClient *client, CanvasScreen *screen, Screen
     bool mouse_on_canvas = mouse_to_pixel(view, destination, mouse, &hovered_x, &hovered_y);
     net_client_set_cursor(client, mouse_on_canvas, hovered_x, hovered_y);
 
+    bool manual_connect = manual_connect_visible(view);
+    if (!manual_connect)
+    {
+        screen->server_ip_focused = false;
+    }
+
     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
     {
         if (CheckCollisionPointRec(mouse, done_button()))
         {
             log_out(client, current, entry, "Thanks for playing!");
             return;
+        }
+
+        screen->server_ip_focused = manual_connect &&
+                                    CheckCollisionPointRec(mouse, server_ip_field());
+        if (manual_connect && CheckCollisionPointRec(mouse, connect_button()))
+        {
+            connect_manually(client, screen);
         }
 
         bool picked_color = false;
@@ -423,7 +536,16 @@ static void update_canvas_screen(NetClient *client, CanvasScreen *screen, Screen
         }
     }
 
-    if (view->state == NET_STATE_CONNECTED && CheckCollisionPointRec(mouse, destination))
+    if (screen->server_ip_focused)
+    {
+        type_server_ip(screen->server_ip);
+        if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER))
+        {
+            connect_manually(client, screen);
+        }
+    }
+
+    if (mouse_on_canvas)
     {
         float wheel = GetMouseWheelMove();
         if (wheel > 0.0f)
@@ -450,9 +572,10 @@ static void update_canvas_screen(NetClient *client, CanvasScreen *screen, Screen
         screen->pan.x += delta.x;
         screen->pan.y += delta.y;
     }
+    screen->pan = clamp_canvas_pan(view, screen->zoom, screen->pan);
 
-    if (IsKeyPressed(KEY_R) && view->state != NET_STATE_CONNECTED &&
-        !net_client_discover(client, 0))
+    if (IsKeyPressed(KEY_R) && !screen->server_ip_focused &&
+        view->state != NET_STATE_CONNECTED && !net_client_discover(client, 0))
     {
         show_notice(screen, view->last_error);
     }
@@ -562,6 +685,25 @@ static void draw_sidebar(const NetClientView *view, const CanvasScreen *screen,
              (int)done.y + 9, 14, RAYWHITE);
 }
 
+static void draw_manual_connect(const NetClientView *view, const CanvasScreen *screen)
+{
+    DrawRectangle(SIDEBAR_WIDTH + 12, 12, 344, 136, (Color){32, 34, 38, 235});
+    DrawText(view->status_message, SIDEBAR_WIDTH + 24, 24, 20, RAYWHITE);
+    DrawText("Press R to search again", SIDEBAR_WIDTH + 24, 52, 16, LIGHTGRAY);
+    DrawText("or type the server's IP:", SIDEBAR_WIDTH + 24, 82, 14, LIGHTGRAY);
+
+    Rectangle field = server_ip_field();
+    DrawRectangleRec(field, (Color){45, 48, 54, 255});
+    DrawRectangleLinesEx(field, 1.0f, screen->server_ip_focused ? SKYBLUE : DARKGRAY);
+    bool empty = screen->server_ip[0] == '\0';
+    DrawText(empty ? "e.g. 192.168.1.10" : screen->server_ip, (int)field.x + 8,
+             (int)field.y + 9, 14, empty ? GRAY : RAYWHITE);
+
+    Rectangle button = connect_button();
+    DrawRectangleRec(button, (Color){64, 105, 150, 255});
+    DrawText("Connect", (int)button.x + 28, (int)button.y + 9, 14, RAYWHITE);
+}
+
 static void draw_canvas_screen(const NetClient *client, const CanvasScreen *screen)
 {
     const NetClientView *view = net_client_get_view(client);
@@ -571,31 +713,35 @@ static void draw_canvas_screen(const NetClient *client, const CanvasScreen *scre
         palette_size = PROTO_PALETTE_MAX;
     }
 
-    draw_sidebar(view, screen, palette_size);
-
     Vector2 mouse = GetMousePosition();
-    if (screen->texture.id != 0 && view->canvas_width > 0 && view->canvas_height > 0)
+    Rectangle destination = canvas_destination(view, screen->zoom, screen->pan);
+    bool has_canvas = screen->texture.id != 0 && view->canvas_width > 0 &&
+                      view->canvas_height > 0;
+    if (has_canvas)
     {
-        Rectangle destination = canvas_destination(view, screen->zoom, screen->pan);
         DrawTexturePro(screen->texture,
                        (Rectangle){0, 0, (float)view->canvas_width, (float)view->canvas_height},
                        destination, (Vector2){0, 0}, 0.0f, WHITE);
         draw_other_cursors(client, view, destination);
-        uint16_t x = 0;
-        uint16_t y = 0;
-        if (mouse_to_pixel(view, destination, mouse, &x, &y))
-        {
-            DrawText(TextFormat("Pixel: %u, %u", (unsigned)x, (unsigned)y),
-                     SIDEBAR_WIDTH + 16, GetScreenHeight() - 24, 14, RAYWHITE);
-        }
     }
-    else
+
+    draw_sidebar(view, screen, palette_size);
+
+    uint16_t x = 0;
+    uint16_t y = 0;
+    if (has_canvas && mouse_to_pixel(view, destination, mouse, &x, &y))
+    {
+        DrawText(TextFormat("Pixel: %u, %u", (unsigned)x, (unsigned)y),
+                 SIDEBAR_WIDTH + 16, GetScreenHeight() - 24, 14, RAYWHITE);
+    }
+
+    if (manual_connect_visible(view))
+    {
+        draw_manual_connect(view, screen);
+    }
+    else if (!has_canvas)
     {
         DrawText(view->status_message, SIDEBAR_WIDTH + 24, 24, 20, RAYWHITE);
-        if (view->state == NET_STATE_ERROR || view->state == NET_STATE_DISCONNECTED)
-        {
-            DrawText("Press R to try again", SIDEBAR_WIDTH + 24, 52, 16, LIGHTGRAY);
-        }
     }
 
     if (screen->notice_remaining > 0.0f && screen->notice[0] != '\0')
